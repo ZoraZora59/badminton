@@ -262,7 +262,7 @@ export default function Create() {
 
   if (isEdit && !loaded) {
     return (
-      <PageFrame title={pageTitle} activeTab="home">
+      <PageFrame title={pageTitle}>
         <View className="create--loading">
           <Empty text="加载中…" />
         </View>
@@ -271,7 +271,7 @@ export default function Create() {
   }
 
   return (
-    <PageFrame title={pageTitle} activeTab="home" footer={footerNode}>
+    <PageFrame title={pageTitle} footer={footerNode}>
       <View className="create__form">
         {/* 沿用上次：周常局不用每次重打场馆名。只有我开过局时才出现 */}
         {!isEdit && lastAct ? (
@@ -301,39 +301,38 @@ export default function Create() {
           </View>
         </View>
 
-        {/* 开打时间 + 结束时间 */}
-        <View className="field-row">
-          <View className="field field--half">
-            <Text className="field__label">开打时间</Text>
-            <View className="field__pickers">
-              <Picker mode="date" value={startDate} onChange={(e) => setStartDate(e.detail.value)}>
-                <View className="picker-cell picker-cell--date">
-                  <Text className="picker-cell__val">{startLabel}</Text>
-                  <Text className="picker-cell__arrow">▾</Text>
-                </View>
-              </Picker>
-              <Picker mode="time" value={startTime} onChange={(e) => setStartTime(e.detail.value)}>
-                <View className="picker-cell picker-cell--time">
-                  <Text className="picker-cell__time num">{startTime}</Text>
-                </View>
-              </Picker>
-            </View>
+        {/* 开打时间 & 结束时间（上下两行，避免 375px 并排溢出） */}
+        <View className="field">
+          <Text className="field__label">开打时间</Text>
+          <View className="field__pickers">
+            <Picker className="picker-wrap picker-wrap--date" mode="date" value={startDate} onChange={(e) => setStartDate(e.detail.value)}>
+              <View className="picker-cell picker-cell--date">
+                <Text className="picker-cell__val">{startLabel}</Text>
+                <Text className="picker-cell__arrow">▾</Text>
+              </View>
+            </Picker>
+            <Picker className="picker-wrap picker-wrap--time" mode="time" value={startTime} onChange={(e) => setStartTime(e.detail.value)}>
+              <View className="picker-cell picker-cell--time">
+                <Text className="picker-cell__time num">{startTime}</Text>
+              </View>
+            </Picker>
           </View>
-          <View className="field field--half">
-            <Text className="field__label">结束时间</Text>
-            <View className="field__pickers">
-              <Picker mode="date" value={endDate} onChange={(e) => setEndDate(e.detail.value)}>
-                <View className="picker-cell picker-cell--date">
-                  <Text className="picker-cell__val">{endLabel}</Text>
-                  <Text className="picker-cell__arrow">▾</Text>
-                </View>
-              </Picker>
-              <Picker mode="time" value={endTime} onChange={(e) => setEndTime(e.detail.value)}>
-                <View className="picker-cell picker-cell--time">
-                  <Text className="picker-cell__time num">{endTime}</Text>
-                </View>
-              </Picker>
-            </View>
+        </View>
+
+        <View className="field">
+          <Text className="field__label">结束时间</Text>
+          <View className="field__pickers">
+            <Picker className="picker-wrap picker-wrap--date" mode="date" value={endDate} onChange={(e) => setEndDate(e.detail.value)}>
+              <View className="picker-cell picker-cell--date">
+                <Text className="picker-cell__val">{endLabel}</Text>
+                <Text className="picker-cell__arrow">▾</Text>
+              </View>
+            </Picker>
+            <Picker className="picker-wrap picker-wrap--time" mode="time" value={endTime} onChange={(e) => setEndTime(e.detail.value)}>
+              <View className="picker-cell picker-cell--time">
+                <Text className="picker-cell__time num">{endTime}</Text>
+              </View>
+            </Picker>
           </View>
         </View>
 
@@ -341,13 +340,13 @@ export default function Create() {
         <View className="field">
           <Text className="field__label">报名截止</Text>
           <View className="field__pickers">
-            <Picker mode="date" value={ddlDate} onChange={(e) => setDdlDate(e.detail.value)}>
+            <Picker className="picker-wrap picker-wrap--date" mode="date" value={ddlDate} onChange={(e) => setDdlDate(e.detail.value)}>
               <View className="picker-cell picker-cell--date">
                 <Text className="picker-cell__val">{ddlLabel}</Text>
                 <Text className="picker-cell__arrow">▾</Text>
               </View>
             </Picker>
-            <Picker mode="time" value={ddlTime} onChange={(e) => setDdlTime(e.detail.value)}>
+            <Picker className="picker-wrap picker-wrap--time" mode="time" value={ddlTime} onChange={(e) => setDdlTime(e.detail.value)}>
               <View className="picker-cell picker-cell--time">
                 <Text className="picker-cell__time num">{ddlTime}</Text>
               </View>

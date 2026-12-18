@@ -1,20 +1,24 @@
 import { Fragment, useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView } from '@tarojs/components';
-import Taro, { useDidShow, usePullDownRefresh, useShareAppMessage, useShareTimeline } from '@tarojs/taro';
+import Taro, { useDidShow, useShareAppMessage, useShareTimeline } from '@tarojs/taro';
 import { ActivityStatus, SignupStatus, type ActivityVM, type UserStatsVM } from '@badminton/shared';
 import { api } from '../../services/endpoints';
 import { ensureLogin } from '../../services/auth';
 import { useUser } from '../../store/user';
 import { toastError } from '../../services/api';
+import { useNavMetrics } from '../../hooks/useNavMetrics';
 import { Avatar, Tag, Empty, Icon } from '../../components';
 import { fmtCardTime, greetingText } from '../../utils/format';
+import { px } from '../../utils/px';
 import { finishedDividerIndex, sortHomeActivities } from '../../utils/activity';
 import './index.scss';
 
 export default function Home() {
   const user = useUser();
+  const nav = useNavMetrics();
   const [all, setAll] = useState<ActivityVM[]>([]);
   const [stats, setStats] = useState<UserStatsVM | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -31,10 +35,15 @@ export default function Home() {
     load();
   });
 
-  usePullDownRefresh(async () => {
-    await load();
-    Taro.stopPullDownRefresh();
-  });
+  const onRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await load();
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   // 首页是约球入口：转发/朋友圈都落到首页，邀请好友一起约
   useShareAppMessage(() => ({
@@ -80,8 +89,8 @@ export default function Home() {
     <View className="home">
       {/* 绿色头部 */}
       <View className="home__header">
-        <View className="home__statusbar" />
-        <View className="home__greet">
+        <View className="home__statusbar" style={{ height: `${nav.statusBarHeight}px` }} />
+        <View className="home__greet" style={{ paddingRight: `${nav.capsuleReserve}px` }}>
           <View>
             <Text className="home__hi">{greetingText()} 🏸</Text>
             <Text className="home__title">我的球局</Text>
@@ -107,7 +116,13 @@ export default function Home() {
 
       {/* 列表区 */}
       <View className="home__body">
-        <ScrollView scrollY className="home__list">
+        <ScrollView
+          scrollY
+          className="home__list"
+          refresherEnabled
+          refresherTriggered={refreshing}
+          onRefresherRefresh={onRefresh}
+        >
           {shown.length === 0 ? (
             <Empty text="这里还没有球局" hint="点右下角 + 发起新局，分享给球友一起打" />
           ) : (
@@ -130,18 +145,18 @@ export default function Home() {
                     <View className="card__meta">
                       {mine ? <View className="card__mine">{mine}</View> : null}
                       <View className="card__meta-item">
-                        <Icon name="clock" size={13} color="#80878f" />
+                        <Icon name="clock" size={13} color="#525c64" />
                         <Text className="card__meta-txt num">{fmtCardTime(a.startAt)}</Text>
                       </View>
                       <View className="card__meta-item">
-                        <Icon name="pin" size={13} color="#80878f" />
+                        <Icon name="pin" size={13} color="#525c64" />
                         <Text className="card__meta-txt">{a.venue} · {a.courtCount} 片</Text>
                       </View>
                     </View>
                     <View className="card__bottom">
                       <View className="card__wall">
                         {a.members.slice(0, 4).map((m, i) => (
-                          <View key={m.id} className="card__wall-item" style={{ marginLeft: i === 0 ? 0 : '-9px', zIndex: 10 - i }}>
+                          <View key={m.id} className="card__wall-item" style={{ marginLeft: i === 0 ? 0 : px(-9), zIndex: 10 - i }}>
                             <Avatar name={m.nickname} src={m.avatarUrl} size={28} ring />
                           </View>
                         ))}

@@ -128,6 +128,24 @@
     justify-content: center;
     gap: 14px;
   }
+  &__presets {
+    display: flex;
+    justify-content: center;
+    gap: 12px;
+  }
+  &__preset {
+    height: 36px;
+    min-width: 96px;
+    padding: 0 14px;
+    border-radius: 10px;
+    background: var(--c-success-bg);
+    color: var(--c-primary-text);
+    font-size: 13px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
   &__manual-input {
     width: 88px;
     height: 44px;
@@ -177,6 +195,9 @@
       background: var(--c-primary);
       color: #fff;
       box-shadow: 0 6px 16px rgba(22, 163, 74, 0.3);
+    }
+    &--disabled {
+      opacity: 0.55;
     }
   }
   &__check {

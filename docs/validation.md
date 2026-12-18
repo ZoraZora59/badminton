@@ -9,7 +9,7 @@
 
 | 闭环 | 覆盖用户故事 | 核心完成态 | 工程证据 | 体验证据 | 状态 |
 |---|---|---|---|---|---|
-| 报名签到闭环 | E3 / E4 | 球友完成报名、候补、请假、自助签到；局长完成三类名单确认、批量签到、候补补位、Guest、本场水平确认，并产出分组输入 `participants` | `backend/test/api.test.ts` 覆盖报名、满员候补、自动补位、请假、批量签到、自助签到、Guest、参赛者池；核心代码见 `signups` / `checkin` 模块 | `activity` 页三类头像墙与球友操作区；`checkin` 页签到清单、候补补位、Guest 和 LevelSheet；完整手动清单见本文「微信小程序手动验证清单」第 3、4 项 | ✅ |
+| 报名签到闭环 | E3 / E4 | 球友完成报名、候补、请假（含二次确认）、自助签到；局长完成三类名单确认、批量签到、候补补位（自动勾选）、Guest、本场水平确认（`dirtyRef` 草稿防覆写），并产出分组输入 `participants` | 历史 `backend/test/api.test.ts`（注意：历史 `leave` 用例仅测候补态 `p5`，正选请假补位尚未补测）；本次未连接 DB 跑 `test:api` | `activity` 三类头像墙与二次确认；`checkin` 整行点击热区与草稿保护（**未运行 DevTools `verify:ui` 与真机验收**） | 🟡 |
 
 详细编制见 [`loop-engineering.md`](./loop-engineering.md)。该闭环的接口覆盖和页面入口均已落地；每次发布前仍需用微信开发者工具或真机复验三类头像墙、自助签到、签到页和分组输入是否一致。
 
@@ -34,7 +34,7 @@
 | US-3.1 报名/取消 | `POST /activities/:id/signups`、`DELETE …/signups/me` | api.test 报名=SIGNED_UP、取消触发补位 | ✅ |
 | US-3.2 满员自动候补 + 自动补位 | 同上（service 内 autofill） | api.test p4 满员→WAITLIST，p3 取消→p4 自动转正；seed 活动2 = 8 正选+2 候补 | ✅ |
 | US-3.3 带朋友 +1 | `POST …/signups {plusOne}` | 占位计数含 +1（capacity 计算）；`activity` 页「+1 带人」**点击弹确认选「带1人/带2人」**。**+1 在签到页自动物化成归属带人者的 Guest 行**（`broughtBySignupId`，幂等），局长现场补名字/本场水平、可移除（移除即回收 `plusOne`）；api.test「E3+」覆盖物化/幂等/改名/移除 | ✅ |
-| US-3.4 请假 | `POST …/signups/me/leave` | api.test leave→LEAVE 并触发补位 | ✅ |
+| US-3.4 请假 | `POST …/signups/me/leave` | 历史 `api.test` 仅覆盖候补记录请假，正选请假触发补位尚未专项自动化测试；前端 `activity` 页已加请假/取消报名二次确认 | 🟡 |
 | US-3.5 头像墙三类名单 | `GET /activities/:id/signups` | `activity` 页**三区块头像墙**：已报名/候补/请假，各区块头像+昵称+人数，超 8 人折叠 +N。**+1 带人在已报名/候补里按真实身位画虚位影位**（表头人数=身位口径，与卡片「已报名 N」一致）；请假不带 +1 入场 | ✅ |
 
 ## E4 签到与出勤
@@ -51,8 +51,8 @@
 |---|---|---|---|
 | US-5.1 从签到名单选人 | `GET /activities/:id/participants` | api.test 物化参赛者（真人+Guest）；`grouping` 向导**①选人步骤**默认全选、可点头像排除未上场者 | ✅ |
 | US-5.2 智能平衡 | `POST …/grouping/preview {mode:BALANCED}` | engine.test：两边实力接近、**多轮之间轮换搭档/对手、无完全相同的对阵**（旧引擎每轮阵容原样重复，见 [engine-eval](./engine-eval/README.md) C0/C1）；api.test 平衡预览 | ✅ |
-| US-5.3 自动轮转 美式/墨式 | preview `{mode:ROTATION, rotation}` | engine.test 美式搭档零重复/对手均摊/拦一边倒对局、墨式按 standings 锁场地。**墨式没有调用方传积分，预览等同平衡模式**（「打完一轮按积分重排」未闭环，见 engine-eval 已知限制） | 🟡 |
-| US-5.4 场地数/轮数/混双参数 | preview settings | engine.test 出场/轮空均衡；场地/轮数在 `grouping` 向导设置，**混双在建局阶段设置（仅双打）**，向导默认沿用建局的玩法/模式/场地数/混双；**轮数默认按活动时长估算（每轮约 15–20 分钟）并给区间提示，局长仍可手动调整** | ✅ |
+| US-5.3 自动轮转 美式/墨式 | preview `{mode:ROTATION, rotation}` + `/grouping/replan` + `/grouping/next-round` | engine.test 美式搭档零重复/对手均摊/拦一边倒对局、墨式按 standings 锁场地且场内按归一化积分拆队；看板支持「重排后续轮次 / 再加 1 轮」消费实时积分 | 🟡 |
+| US-5.4 场地数/轮数/混双/分层/固搭 | preview settings (`balanceStyle`, `lockedPairs`, `prioritizeLate`) | `grouping` 向导收拢为 2 步（折叠已继承参数、新增 `TIERED`/`MIXED_ALL` 分层切换与双打固搭）；12 轮 4 男 4 女混双保持 0 违例；修复 `R{r.index}` 与换位即时重算 | 🟡 |
 | US-5.5 点选换位微调（算法给草稿，人拍板） | `POST /matches/:id/swap`（确认后）+ `grouping` 页草稿态本地交换 | api.test swap：场上↔轮空对调生效；**交互为「选中一人再点另一人(含轮空席)交换」，页面文案与之一致（不再出现"拖拽"误导）** | ✅ |
 | US-5.6 场地×轮次看板预览 | preview 返回 rounds | api.test 校验 rounds/每轮场次/队伍人数/轮空数 | ✅ |
 | US-5.7 混双约束（可选） | preview `mixedDoubles`（**建局阶段开启**） | 引擎按性别组队（一男一女，UNKNOWN 视作可搭配）且**轮空时照顾性别配平**，违例数压到「轮空公平约束下的理论下界」；不可满足时 `metrics.mixedViolations` 报违例队数、前端明确提示并可换位调整；engine.test「4男4女→0 / 5男5女→0 / 5男4女 9 轮→下界 4 / 含 Guest 可配平→0 / 男男队在男生间均摊」 | ✅ |
@@ -67,9 +67,9 @@
 | 故事 | 接口 | 测试/页面 | 状态 |
 |---|---|---|---|
 | US-6.1 看板 + 轮空提示 | `GET /activities/:id/board` | api.test 确认后看板 totalRounds；`board` 页轮次切换+轮空；当前轮下方新增「完整赛程」总览（每轮各场地对阵/比分/轮空一屏可扫，点任意轮切换查看），开赛前不再一屏只有一轮 | ✅ |
-| US-6.2 大字比分+大按钮计分定胜负 | `POST /matches/:id/score` | api.test 21:15→winner A、FINISHED；`scoring` 页 | ✅ |
-| US-6.3 改判 | `PATCH /matches/:id/score` | api.test 改判翻盘；平局被拒(400)；参与球友改判生效 | ✅ |
-| US-6.4 我今天打几场/下一场 | board（`BoardVM` 新增 `hostId` / `RoundVM.playType`） | `board` 页顶部「我的下一场」卡（第几轮·几号场·搭档·对手，可直接进计分；轮空时给出下一场在哪轮），全页高亮「我」；`myPid` 优先查花名册——全程轮空的人不出现在任何对阵里，只扫 matches 会把他当成围观者。**体验未经真机/DevTools 验证**（verify:ui 已失效，见文末） | 🟡 |
+| US-6.2 大字比分+大按钮计分定胜负 | `POST /matches/:id/score` | 计分页默认露出数字输入 + 左/右队 21 快捷预设 + `+1/-1` + `setKeepScreenOn` 防息屏 + 单一主按钮，围观者隐藏计分按钮 | 🟡 |
+| US-6.3 改判 | `PATCH /matches/:id/score` | 看板已结束对局对局长/参与者可点击进计分页改判（提交前弹 `showModal` 二次确认） | 🟡 |
+| US-6.4 我今天打几场/下一场 | board（`BoardVM` 新增 `version` / `mode`）+ `GET /board/version` | `board` 页 12s 轻量版本轮询 + 下拉刷新迁移至 `PageFrame` ScrollView + 空轮次保护 + 名单弹层新增临时球友与一键重排后续/再加 1 轮。**未经真机/DevTools 验证** | 🟡 |
 | US-6.5 对局计时（可选） | — | v1 未做 | ⚪ |
 
 > 2026-07-18 计分体验加固：
@@ -79,14 +79,14 @@
 ## E7 结算与战报
 | 故事 | 接口 | 测试/页面 | 状态 |
 |---|---|---|---|
-| US-7.1 今日榜（队制/个人制） | `GET /activities/:id/summary` | api.test rank≥2；`summary` 页随 mode 切换 | ✅ |
+| US-7.1 今日榜（智能平衡/个人积分制） | `GET /activities/:id/summary` | `rankSummaryRows`（轮转按场均分/场均净胜分、竞赛并列名次 `1,1,3`）；`summary` 页高亮「我」且仅局长可点「结束活动」 | 🟡 |
 | US-7.2 本场 MVP | summary.mvp | api.test mvp 非空 | ✅ |
 | US-7.3 战报分享卡 | summary 数据 | `summary` 页**战报分享卡预览**（`ShareCard` 弹层：活动名+日期+MVP+今日榜 TOP3），转发走 useShareAppMessage | ✅ |
 
 ## E8 个人战绩
 | 故事 | 接口 | 测试/页面 | 状态 |
 |---|---|---|---|
-| US-8.1 累计战绩（局数/胜率/积分/最佳搭档/难兄难弟/趋势） | `GET /users/:id/stats` | `test/stats.test.ts` 6 例：最佳搭档按共同胜场、难兄难弟按一起输球次数、唯一搭档不与最佳撞人（null）、Guest/对手不进聚合、trend 近7升序、recentMatches 近10倒序、winRate 两位小数；api.test totalGames=wins+losses | ✅ |
+| US-8.1 累计战绩（局数/胜率/积分/最佳搭档/难兄难弟/趋势） | `GET /users/:id/stats` | 排除已取消活动、`finishedAt ?? createdAt` 排序、`pickTop` 要求 `wins>=1`、`pickWorstPartner` 循环内跳过最佳且 `losses>=1`、`profile` `+8` 时间、`player` 返回键移出状态栏、TA 名称替换硬编码「我」 | 🟡 |
 | US-8.2 分享战绩 | 同上 | `profile` 页分享 | ✅ |
 | US-8.3 只读查看他人战绩 | `GET /users/:id/stats`（免登录） | `profile?id=` 只读 | ✅ |
 
@@ -123,28 +123,18 @@
 ## 自动化测试结果
 
 ```
-pnpm --filter @badminton/backend test        # 全量（2026-09-16 实测全绿）
-  ✓ test/engine.test.ts (45 tests)  # 原 22 例 + 分组引擎评测回归 20 例（审计确认的 18 条缺陷 C0–C17 各至少一例、
-                                    #   墨式锁场地+轮空、积分部分缺失、轮次排序；断言在 seed 1..5 上都成立）
-                                    #   + 随机参数矩阵（结构/出场/逐轮轮空公平）+ 大规模耗时（含大量轮空）
-  ✓ test/levels.test.ts (7 tests)   # shared 等级映射：权重单调、DEFAULT_LEVEL、未知值兜底
-  ✓ test/api.test.ts (13 tests)     # E1 登录+1:1；E2–E8 完整走查；R1 空 body 兜底；E3+ +1 物化；
-                                    #   G1 非局长 cancel/PATCH 403；G2 手动 promote；G3 报名幂等与 +1 容量；
-                                    #   G4 候补严格队列；G5 开打守卫/Guest 守卫/二次 confirm 覆盖语义
-  ✓ test/roster.test.ts (8 tests)   # E9 开打后名单可变更（退出/归队/换人/重开一场）
-  ✓ test/stats.test.ts (6 tests)    # 最佳搭档/难兄难弟/趋势/近局/胜率口径
-  Test Files  5 passed (5)
-       Tests  79 passed (79)
+pnpm --filter @badminton/backend test:unit   # 无需数据库（最近一次离线实测全绿，共 64 例）
+  ✓ test/engine.test.ts (52 tests)         # C0–C17 + 随机矩阵 + 大规模耗时 + 12轮混双/分层/固搭/增量重排/墨式积分
+  ✓ test/levels.test.ts (7 tests)          # shared 非线性等级映射与木桶战力
+  ✓ test/stats-summary.test.ts (5 tests)   # 榜单口径/并列名次/搭档聚合/finishedAt/共享红线词表
 
-pnpm --filter @badminton/backend test:unit   # engine+levels，无需数据库（CI / pre-push 用；引擎用例约 10s）
-pnpm --filter @badminton/backend test:api    # api+stats+roster，需本机 config.local.yml + dev 库
+pnpm --filter @badminton/backend test:api    # api+stats+roster（需本机 config.local.yml + dev 库；当前环境缺 config.local.yml 未运行）
 
-pnpm --filter @badminton/frontend test       # 前端单测（2026-09-16 实测全绿）
-  ✓ test/format.test.ts             # cleanRemark 不碰钱红线全集（AA/费用/元/人 等逐分支）+ UTC→+8 格式化
-  ✓ test/api.test.ts                # 非 GET 空 body 兜底 {}、401 清 token、ApiError 分支
-  Test Files  4 passed (4)
-       Tests  58 passed (58)
+pnpm --filter @badminton/frontend test       # 前端单测（离线实测全绿）
+  ✓ test/activity.test.ts / test/api.test.ts / test/format.test.ts / test/scoreDraft.test.ts
 ```
+
+> **诚实边界**：当前本地无 `backend/config/config.local.yml` 与微信上传私钥（`frontend/ci/private.*.key`），且 DevTools `verify:ui` 在 36.6.0 下结构性失效，因此 `test:api`、线上库迁移与部署、小程序上传、DevTools 门禁及真机验证**均未运行**。
 
 CI：`.github/workflows/ci.yml` 每次 push master 跑 shared 构建 + 前端 typecheck/test + 后端构建/test:unit（留痕）；本地 pre-push 钩子（`scripts/git-hooks/`）跑同一套。
 
@@ -181,7 +171,7 @@ CI：`.github/workflows/ci.yml` 每次 push master 跑 shared 构建 + 前端 ty
 
 链路：nginx(443, Let's Encrypt) → 反代 `/api` → pm2 `badminton-backend`(127.0.0.1:3010, env=prod, auth=wechat) → MySQL 内网 127.0.0.1:3204 **库 badminton**（线上库，已 push schema + seed 数据）。验证用的是真正的线上 `badminton` 库，非 dev 库。本次混双特性新增的 `Activity.mixedDoubles` 列已通过 SSH 在线上库补齐（`tinyint(1) NOT NULL DEFAULT 0`，与 dev 一致），对旧代码向后兼容，待新代码部署后生效。
 
-**小程序已上传**：`node ci/upload.cjs` 成功上传「开发版 0.1.0」（指向线上 API）。
+**本地版本记录**：`frontend/ci/version.json` 记录最近上传版本号为 `0.1.34`（当前本地无上传私钥，本次未触发新上传）。
 
 **最后一步（仅你能在微信后台做）**：request 合法域名加 `https://badminton.zorazora.cn`，再把开发版设为「体验版」即可真机验证。
 

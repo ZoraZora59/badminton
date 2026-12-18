@@ -3,6 +3,7 @@ import { View, Text } from '@tarojs/components';
 import Taro, { useRouter, useDidShow, useShareAppMessage, useShareTimeline } from '@tarojs/taro';
 import { ActivityStatus, GroupMode, type ActivityVM, type SummaryVM, type TodayRankRowVM } from '@badminton/shared';
 import { api } from '../../services/endpoints';
+import { useUser } from '../../store/user';
 import { toastError } from '../../services/api';
 import { Avatar, Empty, PrimaryButton, ShareCard, Icon, PageFrame } from '../../components';
 import { fmtMonthDay, fmtWeekday } from '../../utils/format';
@@ -11,19 +12,26 @@ import './index.scss';
 export default function Summary() {
   const router = useRouter();
   const id = Number(router.params.id);
+  const me = useUser();
   const [data, setData] = useState<SummaryVM | null>(null);
   const [act, setAct] = useState<ActivityVM | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [loadErr, setLoadErr] = useState(false);
   const [finishing, setFinishing] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
 
   const load = useCallback(async () => {
     if (!id) return;
+    setLoadErr(false);
     try {
       const [s, a] = await Promise.all([api.getSummary(id), api.getActivity(id)]);
       setData(s);
       setAct(a);
     } catch (e) {
+      setLoadErr(true);
       toastError(e);
+    } finally {
+      setLoaded(true);
     }
   }, [id]);
 
@@ -31,15 +39,25 @@ export default function Summary() {
     load();
   });
 
-  // ROTATION = 个人积分制（看积分）；BALANCED = 队制（看胜场）
-  const isTeam = data?.mode === GroupMode.BALANCED;
-  const modeLabel = isTeam ? '队制' : '个人积分制';
+  // 平衡模式按胜场/净胜分；轮转模式按场均得分/场均净胜分
+  const isBalanced = data?.mode === GroupMode.BALANCED;
+  const modeLabel = isBalanced ? '智能平衡' : '个人积分制';
 
-  const rankValue = (r: TodayRankRowVM) => (isTeam ? `${r.wins}胜` : `+${r.points}`);
+  const rankValue = (r: TodayRankRowVM) =>
+    isBalanced ? `${r.wins}胜${r.losses}负` : `场均 ${r.avgPoints ?? r.points}`;
+  const rankSub = (r: TodayRankRowVM) => {
+    const diff = `${r.pointDiff >= 0 ? '+' : ''}${r.pointDiff}`;
+    return isBalanced ? `净胜 ${diff}` : `${r.wins}胜${r.losses}负 · 净胜 ${diff}`;
+  };
 
   const mvp = data?.mvp ?? null;
   const rank = data?.rank ?? [];
   const top3 = rank.slice(0, 3);
+  const canHostFinish =
+    !loadErr &&
+    Boolean(act?.isHost) &&
+    act?.status !== ActivityStatus.FINISHED &&
+    act?.status !== ActivityStatus.CANCELLED;
 
   useShareAppMessage(() => ({
     title: act
@@ -69,7 +87,6 @@ export default function Summary() {
     try {
       await api.finishActivity(id);
       Taro.showToast({ title: '已结束', icon: 'success', duration: 1000 });
-      // 整场流程已结束，回到主页（球局 tab）；switchTab 会清掉签到/分组/看板/结算这条页面栈
       setTimeout(goHome, 1000);
     } catch (e) {
       toastError(e);
@@ -77,7 +94,9 @@ export default function Summary() {
     }
   };
 
-  const footerNode = (
+  const footerNode = loadErr ? (
+    <PrimaryButton text="重新加载" onClick={load} />
+  ) : !loaded ? null : (
     <>
       <View
         className="summary__share bm-btn bm-btn--solid bm-btn--block"
@@ -87,10 +106,10 @@ export default function Summary() {
         <Text className="summary__share-txt">生成战报分享卡</Text>
       </View>
       <View className="summary__foot-gap" />
-      {act?.status === ActivityStatus.FINISHED ? (
-        <PrimaryButton text="返回主页" variant="outline" onClick={goHome} />
+      {canHostFinish ? (
+        <PrimaryButton text="结束活动" variant="outline" disabled={finishing} loading={finishing} onClick={onFinish} />
       ) : (
-        <PrimaryButton text="结束活动" variant="outline" disabled={finishing} onClick={onFinish} />
+        <PrimaryButton text="返回主页" variant="outline" onClick={goHome} />
       )}
     </>
   );
@@ -115,7 +134,7 @@ export default function Summary() {
             <View className="sc-rep__mvp">
               <Avatar name={mvp.displayName} src={mvp.avatarUrl ?? undefined} size={40} ring />
               <View className="sc-rep__mvp-info">
-                <Text className="sc-rep__mvp-tag">🏆 本场 MVP</Text>
+                <Text className="sc-rep__mvp-tag">本场 MVP</Text>
                 <Text className="sc-rep__mvp-name">{mvp.displayName}</Text>
               </View>
               <Text className="sc-rep__mvp-score score">
@@ -145,53 +164,67 @@ export default function Summary() {
   return (
     <PageFrame title="本场结算" activeTab="home" footer={footerNode} overlay={overlayNode}>
       <View className="summary__inner">
-          {/* MVP 卡 */}
-          {mvp ? (
-            <View className="mvp">
-              <View className="mvp__deco" />
-              <View className="mvp__avatar">
-                <Avatar name={mvp.displayName} src={mvp.avatarUrl ?? undefined} size={48} />
-              </View>
-              <View className="mvp__info">
-                <View className="mvp__tag">
-                  <Icon name="trophy" size={13} color="#d7f26b" />
-                  <Text className="mvp__tag-txt">本场 MVP</Text>
+        {loadErr ? (
+          <Empty text="加载战报失败" hint="请检查网络后点击下方重新加载" />
+        ) : !loaded ? (
+          <Empty text="加载中…" />
+        ) : (
+          <>
+            {mvp ? (
+              <View className="mvp">
+                <View className="mvp__deco" />
+                <View className="mvp__avatar">
+                  <Avatar name={mvp.displayName} src={mvp.avatarUrl ?? undefined} size={48} />
                 </View>
-                <Text className="mvp__name">{mvp.displayName}</Text>
-              </View>
-              <View className="mvp__score">
-                <Text className="mvp__wins score">{mvp.wins}胜</Text>
-                <Text className="mvp__pts">+{mvp.points} 分</Text>
-              </View>
-            </View>
-          ) : null}
-
-          {/* 今日榜标题 */}
-          <View className="summary__head">
-            <Text className="summary__head-title">今日榜</Text>
-            <Text className="summary__head-mode">{modeLabel}</Text>
-          </View>
-
-          {/* 排行列表 */}
-          {rank.length === 0 ? (
-            <Empty text="本场还没有成绩" hint="完成计分后这里会生成今日榜" />
-          ) : (
-            <View className="rank">
-              {rank.map((r, i) => (
-                <View key={r.participantId}>
-                  {i > 0 ? <View className="rank__sep" /> : null}
-                  <View className={`rank__row ${r.rank > 3 ? 'rank__row--dim' : ''}`}>
-                    <Text className={`rank__badge ${r.rank === 1 ? 'rank__badge--first' : ''} score`}>{r.rank}</Text>
-                    <View className="rank__avatar">
-                      <Avatar name={r.displayName} src={r.avatarUrl ?? undefined} size={30} />
-                    </View>
-                    <Text className="rank__name">{r.displayName}</Text>
-                    <Text className={`rank__val score ${r.rank === 1 ? 'rank__val--first' : ''}`}>{rankValue(r)}</Text>
+                <View className="mvp__info">
+                  <View className="mvp__tag">
+                    <Icon name="trophy" size={13} color="#d7f26b" />
+                    <Text className="mvp__tag-txt">本场 MVP</Text>
                   </View>
+                  <Text className="mvp__name">{mvp.displayName}</Text>
                 </View>
-              ))}
+                <View className="mvp__score">
+                  <Text className="mvp__wins score">{mvp.wins}胜</Text>
+                  <Text className="mvp__pts">+{mvp.points} 分</Text>
+                </View>
+              </View>
+            ) : null}
+
+            <View className="summary__head">
+              <Text className="summary__head-title">今日榜</Text>
+              <Text className="summary__head-mode">{modeLabel}</Text>
             </View>
-          )}
+
+            {rank.length === 0 ? (
+              <Empty text="本场还没有成绩" hint="完成计分后这里会生成今日榜" />
+            ) : (
+              <View className="rank">
+                {rank.map((r, i) => {
+                  const isMe = me != null && r.userId != null && r.userId === me.id;
+                  return (
+                    <View key={r.participantId}>
+                      {i > 0 ? <View className="rank__sep" /> : null}
+                      <View className={`rank__row ${r.rank > 3 && !isMe ? 'rank__row--dim' : ''} ${isMe ? 'rank__row--me' : ''}`}>
+                        <Text className={`rank__badge ${r.rank === 1 ? 'rank__badge--first' : ''} score`}>{r.rank}</Text>
+                        <View className="rank__avatar">
+                          <Avatar name={r.displayName} src={r.avatarUrl ?? undefined} size={30} />
+                        </View>
+                        <View className="rank__main">
+                          <View className="rank__nameline">
+                            <Text className="rank__name">{r.displayName}</Text>
+                            {isMe ? <Text className="rank__me-tag">我</Text> : null}
+                          </View>
+                          <Text className="rank__sub num">{rankSub(r)}</Text>
+                        </View>
+                        <Text className={`rank__val score ${r.rank === 1 ? 'rank__val--first' : ''}`}>{rankValue(r)}</Text>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </>
+        )}
       </View>
     </PageFrame>
   );

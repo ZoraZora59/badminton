@@ -7,9 +7,6 @@
   "engines": {
     "node": ">=20"
   },
-  "devDependencies": {
-    "lru-cache": "^7.18.3"
-  },
   "pnpm": {
     "overrides": {
       "webpack": "5.78.0"

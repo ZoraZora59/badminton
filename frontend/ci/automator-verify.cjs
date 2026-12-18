@@ -69,16 +69,28 @@ const SEL = {
   summaryShare: '.summary__share',
 };
 
-// —— 发起页红线词（CLAUDE.md「v1 不碰钱」；扫描 .pf 的 outerWxml，含 placeholder）——
+// —— 发起页红线词（与 shared/src/redline.ts 同源；扫描 .pf 的 outerWxml，含 placeholder）——
 const REDLINE_WORDS = [
   // AA 用边界匹配，避免误伤 class 名/编码串里的连续字母
-  { label: 'AA', re: /(?<![A-Za-z0-9])AA(?![A-Za-z0-9])/ },
+  { label: 'AA', re: /(?:^|[^A-Za-z0-9])AA(?:[^A-Za-z0-9]|$)/i },
+  { label: '现场结', re: /现场结/ },
   { label: '费用', re: /费用/ },
   { label: '支付', re: /支付/ },
-  { label: '收款', re: /收款/ },
   { label: '付款', re: /付款/ },
+  { label: '收费', re: /收费/ },
+  { label: '算账', re: /算账/ },
+  { label: '凑钱', re: /凑钱/ },
+  { label: '收款', re: /收款/ },
+  { label: '缴费', re: /缴费/ },
+  { label: '充值', re: /充值/ },
+  { label: '结算', re: /结算/ },
   { label: '价格', re: /价格/ },
-  { label: '结算', re: /结算/ }, // 发起页不应出现金钱结算文案（战报「本场结算」不在本页）
+  { label: '均摊', re: /均摊/ },
+  { label: '摊钱', re: /摊钱/ },
+  { label: '￥', re: /￥/ },
+  { label: '¥', re: /¥/ },
+  { label: '元/人', re: /元\s*\/\s*人/ },
+  { label: '人均X元', re: /人均.*?元/ },
 ];
 
 // —— console error 过滤口径：仍收集全部 msg.type === 'error'，

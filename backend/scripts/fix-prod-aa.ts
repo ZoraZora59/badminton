@@ -9,11 +9,11 @@
  *   pnpm --filter @badminton/backend exec tsx scripts/fix-prod-aa.ts --env=local
  */
 import { PrismaClient } from '@prisma/client';
+import { hasRedline, REDLINE_KEYWORDS } from '@badminton/shared';
 import { loadConfig, resolveEnv } from '../src/config';
 
 const SAFE = '自带球拍，提前 10 分钟到场热身。';
 const AA_EXACT = '自带球拍，AA 现场结。';
-const SENSITIVE = ['AA', '现场结', '费用', '付款', '算账'];
 
 const cfg = loadConfig(resolveEnv());
 const prisma = new PrismaClient({ datasources: { db: { url: cfg.database.url } } });
@@ -26,15 +26,16 @@ async function main() {
   });
   console.log(`[fix] 精确替换「${AA_EXACT}」→「${SAFE}」：${exact.count} 条`);
 
-  // 2) 复查是否还有任何含敏感词的备注（这些需人工确认，不自动覆盖）
-  const left = await prisma.activity.findMany({
-    where: { OR: SENSITIVE.map((s) => ({ remark: { contains: s } })) },
+  // 2) 用与共享包同源的红线词表逐条复查非空备注（避免把「人均X元」当 SQL 字面量）
+  const all = await prisma.activity.findMany({
+    where: { remark: { not: null } },
     select: { id: true, title: true, remark: true },
   });
+  const left = all.filter((a) => hasRedline(a.remark));
   if (left.length === 0) {
-    console.log('[fix] ✅ 复查：再无 AA/现场结/费用/付款/算账 文案');
+    console.log(`[fix] ✅ 复查：再无红线词库 (${REDLINE_KEYWORDS.join('/')}) 文案`);
   } else {
-    console.log('[fix] ⚠️ 仍有含敏感词的备注（请人工确认后处理）：');
+    console.log('[fix] ⚠️ 仍有含红线词的备注（请人工确认后处理）：');
     for (const a of left) console.log(`   #${a.id} ${a.title} :: ${a.remark}`);
   }
 }

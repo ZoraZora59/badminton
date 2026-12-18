@@ -22,7 +22,7 @@
   }
   &__back,
   &__slot {
-    width: 44px;
+    min-width: 44px;
     height: 44px;
     display: flex;
     align-items: center;
@@ -31,7 +31,7 @@
   }
   &__slot--right {
     justify-content: flex-end;
-    padding-right: 6px;
+    padding-right: 4px;
   }
   &__back-arrow {
     font-size: 30px;
@@ -60,12 +60,15 @@
     min-height: 0;
   }
 
-  /* ===== 底部操作区（浮在常驻 tab 上方）===== */
+  /* ===== 底部操作区（浮在常驻 tab 或底部安全区上方）===== */
   &__footer {
     flex-shrink: 0;
     padding: 12px 16px;
     background: var(--c-card);
     border-top: 1px solid var(--c-border-2);
+  }
+  &__footer--safe {
+    padding-bottom: calc(12px + env(safe-area-inset-bottom));
   }
   &__footer--bare {
     background: var(--c-bg);

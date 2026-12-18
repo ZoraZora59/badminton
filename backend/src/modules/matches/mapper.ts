@@ -1,6 +1,13 @@
 import { Prisma } from '@prisma/client';
 import type { MatchVM, RoundVM } from '@badminton/shared';
-import { MatchStatus, PlayType, SkillLevel, Team, levelWeight } from '@badminton/shared';
+import {
+  effectiveTeamStrength,
+  MatchStatus,
+  PlayType,
+  SkillLevel,
+  Team,
+  playerEffectiveWeight,
+} from '@badminton/shared';
 import { toParticipantVM } from '../checkin/mapper';
 
 export const matchInclude = {
@@ -14,10 +21,19 @@ export const roundInclude = {
 export type MatchWithPlayers = Prisma.MatchGetPayload<{ include: typeof matchInclude }>;
 export type RoundWithMatches = Prisma.RoundGetPayload<{ include: typeof roundInclude }>;
 
-export function toMatchVM(match: MatchWithPlayers, roundIndex: number): MatchVM {
+export function toMatchVM(
+  match: MatchWithPlayers,
+  roundIndex: number,
+  playType: PlayType = PlayType.DOUBLES,
+): MatchVM {
   const a = match.players.filter((p) => p.team === Team.A);
   const b = match.players.filter((p) => p.team === Team.B);
-  const strength = (rows: typeof a) => rows.reduce((s, r) => s + levelWeight(r.participant.level as SkillLevel), 0);
+  const isSingles = playType === PlayType.SINGLES;
+  const strength = (rows: typeof a) =>
+    effectiveTeamStrength(
+      rows.map((r) => playerEffectiveWeight(r.participant.level as SkillLevel, 0)),
+      isSingles || rows.length <= 1,
+    );
   const sA = strength(a);
   const sB = strength(b);
   return {
@@ -26,7 +42,7 @@ export function toMatchVM(match: MatchWithPlayers, roundIndex: number): MatchVM 
     courtNo: match.courtNo,
     teamA: { team: Team.A, participants: a.map((p) => toParticipantVM(p.participant)), strength: sA },
     teamB: { team: Team.B, participants: b.map((p) => toParticipantVM(p.participant)), strength: sB },
-    strengthGap: Math.abs(sA - sB),
+    strengthGap: Math.round(Math.abs(sA - sB) * 10) / 10,
     status: match.status as MatchStatus,
     scoreA: match.scoreA,
     scoreB: match.scoreB,
@@ -36,12 +52,11 @@ export function toMatchVM(match: MatchWithPlayers, roundIndex: number): MatchVM 
 
 export function toRoundVM(round: RoundWithMatches): RoundVM {
   const bye = Array.isArray(round.byeJson) ? (round.byeJson as number[]) : [];
+  const playType = round.playType as PlayType;
   return {
     index: round.index,
-    // 本轮玩法透传给看板：有人中途离场后场上会**留空位**（2v2 变 1v2），
-    // 前端要靠 playType 算出「这队本该几个人、现在缺几个」，才画得出那个待补的空位。
-    playType: round.playType as PlayType,
-    matches: round.matches.map((m) => toMatchVM(m, round.index)),
+    playType,
+    matches: round.matches.map((m) => toMatchVM(m, round.index, playType)),
     byeParticipantIds: bye,
   };
 }

@@ -11,7 +11,7 @@
 |---|---|---|
 | 组织形式 | **单仓多工程**（pnpm workspace） | `shared` / `backend` / `frontend` 三个包 |
 | 语言 | **TypeScript 全栈** | 前后端共享类型（`@badminton/shared`） |
-| 后端框架 | **Fastify 4** | 轻量、TS 友好、插件化 |
+| 后端框架 | **Fastify 5** | 轻量、TS 友好、插件化 |
 | ORM / DB | **Prisma + MySQL 8** | 数据库独立（`badminton_dev`） |
 | 鉴权 | **微信 `code2session` + JWT**，本地支持 **mock 登录** | 详见 §5 |
 | 校验 | **Zod** | 入参校验 + 由 schema 反推类型 |
@@ -31,7 +31,7 @@ badminton-game/
 ├─ design/                         高保真 + 线框/色彩（已有）
 ├─ docs/                           产品方案 / 用户故事 / 本架构文档
 ├─ shared/                         @badminton/shared —— 前后端共享类型与常量
-│  └─ src/{enums,dto,levels}.ts
+│  └─ src/{enums,dto,levels,courts,redline}.ts
 ├─ backend/                        @badminton/backend —— Fastify + Prisma
 │  ├─ src/
 │  │  ├─ server.ts                 入口：装配置 + 监听
@@ -72,10 +72,10 @@ badminton-game/
 | `WechatAccount` | openid✦, unionid, sessionKey, wxNickname, wxAvatar | 微信身份，1:1 → User |
 | `User` | nickname, avatarUrl, gender, defaultLevel(L1–L6), createdAt | 应用用户；战绩走聚合查询 |
 | `Activity` | hostId→User, title, startAt, endAt, venue, courtCount, capacity, signupDeadline, playType(双打/单打), defaultMode(平衡/轮转), remark, status | 状态 `SIGNUP→ONGOING→FINISHED/CANCELLED` |
-| `Signup` | activityId, participantId, status(报名/候补/请假/已签到), perGameLevel, plusOne(int), order, checkedInAt | 满员自动候补；退出自动补位 |
-| `Participant` | activityId, userId?(真人) **或** guestName(临时), level | 参赛占位身份；Guest 无 openid。报名/签到/分组/计分都引用它 |
-| `Round` | activityId, mode, playType, index, status | 一"轮"赛程 |
-| `Match` | roundId, courtNo, teamA[Participant], teamB[Participant], scoreA, scoreB, winner, status(待开始/进行中/已结束) | 一片场地一局；单打则每队 1 人 |
+| `Signup` | activityId, userId, status(报名/候补/请假), checkedIn, perGameLevel, plusOne(int), order | 满员自动候补；退出自动补位 |
+| `Participant` | activityId, userId?(真人) **或** guestName(临时), level, gender, broughtBySignupId | 参赛占位身份；Guest 无 openid。报名/签到/分组/计分都引用它 |
+| `Round` | activityId, mode, playType, rotation, index, status, byeJson | 一"轮"赛程 |
+| `Match` | roundId, courtNo, scoreA, scoreB, winner, status(待开始/进行中/已结束), finishedAt | 一片场地一局；单打则每队 1 人 |
 | `MatchPlayer` | matchId, participantId, team(A/B) | Match↔Participant 多对多落地 |
 
 > `Participant` 把"真人 User"与"临时 Guest"统一成参赛实体，让分组/计分只依赖 `Participant`（参考 camping 的 actor 模型）。个人战绩跨局按 `User`（即 openid）聚合。
@@ -91,8 +91,10 @@ badminton-game/
 签到  POST /activities/:id/checkin (批量勾)  加Guest POST …/participants
 分组  POST /activities/:id/grouping/preview（引擎产出草稿，不落库）
       POST /activities/:id/grouping/confirm（落库 Round/Match）
-      POST /matches/:id/swap（拖拽换人微调）
-看板  GET  /activities/:id/board
+      POST /activities/:id/grouping/replan（锁定已开打轮次，重排后续 PENDING 轮次）
+      POST /activities/:id/grouping/next-round（基于全部历史与实时积分追加后续轮次）
+      POST /matches/:id/swap（点选换人微调）
+看板  GET  /activities/:id/board      GET /activities/:id/board/version（<200B 轻量版本号）
 计分  POST /matches/:id/score   改判 PATCH /matches/:id/score
 结算  GET  /activities/:id/summary（今日榜 + MVP）
 战绩  GET  /users/:id/stats（跨局聚合）  GET /users/me
@@ -107,7 +109,7 @@ badminton-game/
 **真实流程（线上 / 真机）**
 1. 小程序 `wx.login()` 拿 `code` → `POST /auth/login { code }`。
 2. 后端用 `AppID + AppSecret` 调 `code2session` 换 `openid (+unionid, session_key)`。
-3. `upsert WechatAccount(openid)`；若无关联 `User` 则建一个（默认昵称/头像/默认水平 L3），1:1 绑定。
+3. `upsert WechatAccount(openid)`；若无关联 `User` 则建一个（默认昵称「球友」/默认水平 `DEFAULT_LEVEL=L2`），1:1 绑定。
 4. 签发 **JWT**（含 `userId`），前端存 storage，后续请求带 `Bearer`。
 
 **头像/昵称打通**（当前微信能力，非废弃的 getUserProfile）
@@ -148,7 +150,7 @@ timezone: Asia/Shanghai
   - **平衡 Balanced**：两边实力尽量接近（单场差 ≥ 4 明显加价），同时多轮之间轮换搭档/对手。
   - **轮转 Rotation**：
     - **美式 Americano**：每轮换搭档/对手、尽量不重复；不追求势均力敌，但拦一边倒（单场差 ≥ 6）。
-    - **墨式 Mexicano**：传入 `standings`（当前积分）时按积分锁场地（积分前四同场；混双按性别分别排名；缺积分的人按已知积分中位数参与排名；有人轮空时不做跨场交换）；**目前没有调用方传积分**，预览里等同平衡模式（带轮换）。「每轮打完按积分重排下一轮」尚未闭环，见 engine-eval 的已知限制。
+    - **墨式 Mexicano**：传入 `standings`（当前积分）时按积分锁场地并按归一化积分拆队（混双按性别分别排名；缺积分的人按已知积分中位数参与排名）；看板「重排后续轮次 / 再加 1 轮」会自动聚合当前已完赛场次实时积分传入 `generateNextRounds`，闭环按实时积分续排下一轮。
 - **目标优先级**（所有模式共通，决定取舍方向）：
   1. 出场/轮空均衡（硬约束：**任意一轮打完时**人人轮空次数差 ≤ 1，局长中途结束活动也公平）
   2. 体力：连打不超过理论下界 `ceil(人数/每轮轮空数) − 1` 再 +1；能避免时不连续两轮轮空

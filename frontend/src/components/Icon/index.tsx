@@ -1,4 +1,5 @@
 import { View } from '@tarojs/components';
+import { px } from '../../utils/px';
 import './index.scss';
 
 export type IconName = 'clock' | 'pin' | 'share' | 'trophy' | 'check' | 'users' | 'court' | 'grid' | 'user';
@@ -29,7 +30,7 @@ export default function Icon({ name, size = 16, color = '#5b6b61' }: Props) {
   return (
     <View
       className="bm-icon"
-      style={{ width: `${size}px`, height: `${size}px`, backgroundImage: `url("${uri}")` }}
+      style={{ width: px(size), height: px(size), backgroundImage: `url("${uri}")` }}
     />
   );
 }

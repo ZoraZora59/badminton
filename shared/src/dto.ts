@@ -181,6 +181,9 @@ export interface CheckinListVM {
 }
 
 // ============ 分组 / 对阵 ============
+/** 平衡模式多场分组策略：TIERED=按水平分段（默选，避免高手新手混打） / MIXED_ALL=全员混合强弱配 */
+export type BalanceStyle = 'TIERED' | 'MIXED_ALL';
+
 export interface GroupingSettings {
   playType: PlayType;
   mode: GroupMode;
@@ -188,6 +191,12 @@ export interface GroupingSettings {
   courtCount: number;
   rounds: number; // 轮数
   mixedDoubles?: boolean; // 混双约束
+  /** 平衡模式多场策略（默认 TIERED 同水平同场优先） */
+  balanceStyle?: BalanceStyle;
+  /** 固搭组合（参与者 ID 二元组，引擎尽量保其同队） */
+  lockedPairs?: [number, number][];
+  /** 动态重排时优先安排迟到/累计出场少的球友 */
+  prioritizeLate?: boolean;
   /** 确定性随机种子（测试/重排用） */
   seed?: number;
 }
@@ -195,6 +204,25 @@ export interface GroupingSettings {
 /** POST /activities/:id/grouping/preview */
 export interface GroupingPreviewReq extends GroupingSettings {
   participantIds: number[];
+}
+
+/** POST /activities/:id/grouping/replan — 保留已开打/已完成轮次，仅重排后续未开始轮次 */
+export interface ReplanGroupingReq {
+  participantIds: number[];
+  lockedPairs?: [number, number][];
+  balanceStyle?: BalanceStyle;
+  prioritizeLate?: boolean;
+  seed?: number;
+}
+
+/** POST /activities/:id/grouping/next-round — 追加后续轮次 */
+export interface NextRoundReq {
+  participantIds: number[];
+  addRounds?: number;
+  lockedPairs?: [number, number][];
+  balanceStyle?: BalanceStyle;
+  prioritizeLate?: boolean;
+  seed?: number;
 }
 
 export interface MatchTeamVM {
@@ -278,6 +306,21 @@ export interface BoardVM {
   /** 球馆真实场地编号（透传自活动），配合 courtLabel() 把 courtNo 翻成「5 号场」 */
   courtLabels: string | null;
   rounds: RoundVM[];
+  /** 轻量化版本号，配合 /board/version 做低流量轮询 */
+  version?: string;
+  /** 透传活动玩法/模式，看板直接重排/补人时无需额外拉取活动 */
+  mode?: GroupMode;
+  rotation?: RotationKind;
+  mixedDoubles?: boolean;
+}
+
+/** GET /activities/:id/board/version — <200B 轻量版本号响应 */
+export interface BoardVersionVM {
+  activityId: number;
+  status: ActivityStatus;
+  currentRound: number;
+  totalRounds: number;
+  version: string;
 }
 
 /** POST /matches/:id/score & PATCH（改判） */
@@ -299,12 +342,27 @@ export interface TodayRankRowVM {
   losses: number;
   pointDiff: number; // 净胜分
   winRate: number;
+  /** 总场次（迟到补人时场均对照用） */
+  games?: number;
+  /** 场均积分 */
+  avgPoints?: number;
+  /** 场均净胜分 */
+  avgPointDiff?: number;
 }
 export interface SummaryVM {
   activityId: number;
   mode: GroupMode;
   mvp: TodayRankRowVM | null;
   rank: TodayRankRowVM[];
+}
+
+export interface PartnerSummaryVM {
+  userId: number;
+  displayName: string;
+  avatarUrl: string | null;
+  games?: number;
+  wins?: number;
+  losses?: number;
 }
 
 export interface UserStatsVM {
@@ -314,8 +372,8 @@ export interface UserStatsVM {
   losses: number;
   winRate: number;
   points: number;
-  bestPartner: { userId: number; displayName: string; avatarUrl: string | null } | null;
-  nemesis: { userId: number; displayName: string; avatarUrl: string | null } | null;
+  bestPartner: PartnerSummaryVM | null;
+  nemesis: PartnerSummaryVM | null;
   /** 近 N 局积分趋势（用于柱状图） */
   trend: number[];
   /** 近 N 局对局明细（点击趋势展开，倒序，最新在前） */

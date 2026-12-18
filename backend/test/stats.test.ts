@@ -243,7 +243,7 @@ describe('跨局个人战绩 GET /api/users/:id/stats', () => {
     expect(stats.nemesis.displayName).toBe('丙难兄');
   });
 
-  it('S2: 唯一搭档既是最佳又是一起输最多 → 难兄难弟为 null，不与最佳撞同一人', async () => {
+  it('S2: 唯一搭档 0 胜 2 负 → 不入选最佳搭档，进入难兄难弟', async () => {
     const stats = await fetchStats(uX.id);
     expect(stats.totalGames).toBe(2);
     expect(stats.wins).toBe(0);
@@ -251,11 +251,12 @@ describe('跨局个人战绩 GET /api/users/:id/stats', () => {
     expect(stats.winRate).toBe(0);
     expect(stats.points).toBe(10 + 11);
 
-    // 锁定现状：pickTop 无最低胜场门槛，唯一搭档即使 0 胜也算「最佳搭档」
-    expect(stats.bestPartner).not.toBeNull();
-    expect(stats.bestPartner.userId).toBe(uY.id);
-    // 一起输最多的也是 Y，但与最佳搭档同人 → 难兄难弟让位为 null
-    expect(stats.nemesis).toBeNull();
+    // 0 胜不入选「最佳搭档」，2 负成为「难兄难弟」
+    expect(stats.bestPartner).toBeNull();
+    expect(stats.nemesis).not.toBeNull();
+    expect(stats.nemesis.userId).toBe(uY.id);
+    expect(stats.nemesis.games).toBe(2);
+    expect(stats.nemesis.losses).toBe(2);
 
     // 小样本顺带锁定 trend / recentMatches 的方向：trend 时间升序、明细最新在前
     expect(stats.trend).toEqual([10, 11]);

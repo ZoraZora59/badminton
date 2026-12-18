@@ -27,3 +27,15 @@ button {
     border: none;
   }
 }
+
+/* 全站通用白底卡片基类（me / home / activity 等共用） */
+.card {
+  background: var(--c-card);
+  border-radius: var(--radius-card);
+  padding: 15px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  margin-bottom: 12px;
+}

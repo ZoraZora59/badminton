@@ -1,29 +1,27 @@
-import { GroupMode, PlayType, RotationKind, Gender } from '@badminton/shared';
+import {
+  type BalanceStyle,
+  effectiveTeamStrength,
+  Gender,
+  GroupMode,
+  PlayType,
+  RotationKind,
+} from '@badminton/shared';
 
 /**
  * 分组引擎（纯函数、可注入 seed、确定性）
  *
- * 目标优先级（与 docs/engine-eval 的验收口径一致）：
- *   1. 出场/轮空均衡（硬约束：任意一轮打完时人人轮空次数差 ≤ 1，中途散场也公平）
- *   2. 体力：连打不超过理论下界 ceil(N/轮空数)−1 再 +1，能避免时不连续两轮轮空
- *   3. 不出现完全相同的对阵；搭档在搭遍可搭档的人之前不重复；对手尽量均摊；相邻两轮少碰同一拨人
- *   4. 混双违例最少（男女不等时由「谁轮空」决定下界），且违例在同性别球友之间均摊
- *   5. 平衡/墨式：两边实力差尽量小（单场差 ≥ 4 明显加价）；美式只拦悬殊对局
- *
- * 流程（每个起点）：
- *   ① planRound 逐轮贪心（每轮若干起点 + 两两交换局部搜索）→ ② optimizeByes 轮空计划退火（可选）→ 按新轮空重排对阵
- *   → ③ annealSchedule 整份赛程模拟退火（对阵换位 + 轮空时机互换）→ ④ orderRounds 轮次排序（相邻两轮少重合）
- * 多个起点使用不同权重侧重（RESTART_PROFILES），用 scheduleQuality 按上面的优先级择优，同分再比未缩放的 totalCost。
- * 搜索预算按「轮数 × 上场位 × (上场位 + 轮空位)」收缩。线上（4 核）：常见规模（8–40 人、2–9 场、≤ 12 轮）0.05–0.3s，
- * 100 人 20 场 30 轮约 1s；分组预览在请求里同步执行，接口限制参赛者 ≤ 200 人。
- *
- * 评测与迭代记录见 docs/engine-eval/README.md，评测脚本 backend/scripts/eval-engine.ts。
+ * 优先级（与 docs/engine-eval 验收口径一致）：
+ *   1. 出场/轮空均衡（PrefixFair 逐轮前缀公平：任意轮结束轮空差 ≤ 1；动态重排可选 prioritizeLate 优先照顾迟到球友）
+ *   2. 体力节奏（连打不超过下界 ceil(N/B)-1 再 +1，能避开则不连休）
+ *   3. 搭档/对手/同场去重（先不重现整场对阵，再保固搭，再摊薄重复搭档与对手）
+ *   4. 混双约束（双打开启时，男女不等由轮空决定的下界最小违例 + 同性搭档在同性别球友间均摊；UNKNOWN 作通配兜底）
+ *   5. 分层/实力均衡（BALANCED 默认 TIERED 同水平同场优先；MIXED_ALL 全场强弱配；MEXICANO 按 standings 锁场地）
  */
 
-// ============ 引擎输入/输出（基于参赛者 id，纯数据，便于单测）============
+// ============ 引擎输入/输出 ============
 export interface EnginePlayer {
   id: number;
-  weight: number; // 水平权重（levelWeight）
+  weight: number;
   gender: Gender;
 }
 
@@ -34,8 +32,11 @@ export interface EngineSettings {
   courtCount: number;
   rounds: number;
   mixedDoubles?: boolean;
+  balanceStyle?: BalanceStyle;
+  lockedPairs?: [number, number][];
+  prioritizeLate?: boolean;
   seed?: number;
-  /** 墨式用：参赛者当前积分（live 重排时传真实积分；preview 缺省用水平权重） */
+  /** 墨式用：参赛者当前积分（live 重排传真实积分；preview 缺省按轮换） */
   standings?: Record<number, number>;
 }
 
@@ -43,46 +44,95 @@ export interface EngineTeam {
   ids: number[];
   strength: number;
 }
+
 export interface EngineMatch {
   courtNo: number;
   teamA: EngineTeam;
   teamB: EngineTeam;
   strengthGap: number;
 }
+
 export interface EngineRound {
   index: number;
   matches: EngineMatch[];
   byes: number[];
 }
+
 export interface EngineMetrics {
   totalMatches: number;
   rounds: number;
   appearancesMin: number;
   appearancesMax: number;
   byePerRound: number;
-  /** 重复搭档次数（同一对搭档第 2 次起每次计 1） */
   repeatPartnerPairs: number;
-  /** 重复对手次数（同一对对手第 2 次起每次计 1） */
   repeatOpponentPairs: number;
-  /** 混双约束下未能满足「一男一女」的队伍数（仅 mixedDoubles 双打时累计） */
   mixedViolations: number;
-  /** 最长连续上场轮数（无轮空时等于总轮数） */
   maxConsecutivePlays: number;
-  /** 完全相同的对阵（同两队）再次出现的次数 */
   sameMatchupRepeats: number;
-  /** 同一对搭档最多搭了几次 */
   maxPartnerCount: number;
-  /** 同一对对手最多遇了几次 */
   maxOpponentCount: number;
-  /** 平均两队实力差 */
   avgStrengthGap: number;
 }
+
 export interface EngineSchedule {
   rounds: EngineRound[];
   metrics: EngineMetrics;
 }
 
-// ============ 确定性 PRNG（mulberry32）============
+export interface Weights {
+  partner: number;
+  opponent: number;
+  matchup: number;
+  four: number;
+  mixed: number;
+  mixShare: number;
+  gap: number;
+  gapKnee: number;
+  gapQuad: number;
+  spread: number;
+  streak: number;
+  streakSecond: number;
+  streakOver: number;
+  tally: number;
+  consecBye: number;
+  coplay: number;
+  adjOpponent: number;
+  adjPartner: number;
+  adjFour: number;
+}
+
+export type QualityTerm = 'gap' | 'repeat' | 'fatigue';
+
+export interface EngineTuning {
+  weights?: Partial<Weights>;
+  qualityOff?: QualityTerm[];
+}
+
+/** 增量排兵历史状态（供重排剩余轮次 / 追加下一轮衔接） */
+export interface ScheduleHistory {
+  /** 每个原始 player.id 已出场次数 */
+  playedCount: Record<number, number>;
+  /** 每个原始 player.id 已轮空次数 */
+  byeCount: Record<number, number>;
+  /** 上一轮结束时的连续上场轮数 */
+  streak: Record<number, number>;
+  /** 上一轮刚轮空的 player.id 列表 */
+  lastByes: number[];
+  /** 历史搭档计数："min-max" -> count */
+  partnerCount: Record<string, number>;
+  /** 历史对手计数："min-max" -> count */
+  opponentCount: Record<string, number>;
+  /** 历史同场 4 人组合："a-b-c-d" -> count */
+  fourCount: Record<string, number>;
+  /** 历史完全相同对阵规范键 -> count */
+  matchupCount: Record<string, number>;
+  /** 历史混双违例次数（按人头均摊） */
+  mixedViolCount: Record<number, number>;
+  /** 上一轮各场阵容，用于轮次邻接检查 */
+  prevRoundMatchups: Array<{ teams: [number[], number[]] }>;
+}
+
+// ============ 确定性 PRNG 与键编码 ============
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return function () {
@@ -94,96 +144,152 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/** Fisher–Yates 打散（确定性）。不要用 sort(() => rng()-0.5)：那不是合法比较器，结果依赖实现 */
 function shuffle<T>(arr: T[], rng: () => number): T[] {
   const a = [...arr];
   for (let i = a.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
+    const tmp = a[i];
+    a[i] = a[j];
+    a[j] = tmp;
   }
   return a;
 }
 
-// 两人组合的数值键（id < 2^26 内无碰撞）
-const PAIR_BASE = 1 << 26;
-const pairKey = (a: number, b: number) => (a < b ? a * PAIR_BASE + b : b * PAIR_BASE + a);
-const tri = (c: number) => (c * (c + 1)) / 2; // 已出现 c 次时再来一次的边际代价倍数：第 2、3、4 次出现分别 ×1、×3、×6
-
-function teamSizeOf(playType: PlayType): number {
-  return playType === PlayType.DOUBLES ? 2 : 1;
+function pairIdx(a: number, b: number, n: number): number {
+  return a < b ? a * n + b : b * n + a;
 }
 
-const isMale = (g?: Gender) => g === Gender.MALE;
-const isFemale = (g?: Gender) => g === Gender.FEMALE;
-/** 两人是否「同一已知性别」（混双违例：男男 / 女女；含 UNKNOWN 一律视作可搭配） */
-function sameKnownGender(a: number, b: number, genderOf: Map<number, Gender>): boolean {
-  const g0 = genderOf.get(a);
-  const g1 = genderOf.get(b);
-  return (isMale(g0) && isMale(g1)) || (isFemale(g0) && isFemale(g1));
+function extPairKey(a: number, b: number): string {
+  return a < b ? `${a}-${b}` : `${b}-${a}`;
 }
 
-// ============ 代价权重（按模式）============
-export interface Weights {
-  partner: number; // 重复搭档（每对，边际递增）
-  opponent: number; // 重复对手（每对，边际递增）
-  matchup: number; // 完全相同的对阵再次出现
-  four: number; // 同 4 人再同场（拆法不同）
-  mixed: number; // 混双违例（男男/女女）
-  mixShare: number; // 混双违例在同性别球友之间均摊：某人第 k 次被分进同性队的边际代价 = mixShare·tri(k−1)
-  gap: number; // 两队实力差（每权重单位，线性部分）
-  gapKnee: number; // 实力差超过这个值后开始二次方加价（差 1 可接受，差 3 以上是"欺负人"）
-  gapQuad: number; // 二次方系数
-  spread: number; // 同场水平跨度（每权重单位，平衡模式希望相近水平同场）
-  streak: number; // 连打达到理论下界那一轮的代价（下界之前不计：那是公平排布本来就要的节奏）
-  streakSecond: number; // 连打超过下界 1 轮（评测容差内，但球友已明显累）
-  streakOver: number; // 连打超过下界 +1 之后每轮的重罚（体力优先于其他软目标，含混双配齐）
-  tally: number; // 轮空者已有轮空次数（轮空少的先歇）
-  consecBye: number; // 上一轮刚歇过又歇
-  coplay: number; // 轮空计划：两两同场次数偏离期望的平方（让大家同场机会均匀，少场地时尤其重要）
-  adjOpponent: number; // 轮次排序：相邻两轮做对手的两人对
-  adjPartner: number; // 轮次排序：相邻两轮做搭档
-  adjFour: number; // 轮次排序：相邻两轮同 4 人同场
+function fourKeySorted(ids: number[]): string {
+  return [...ids].sort((x, y) => x - y).join('-');
 }
 
-function weightsFor(teamSize: number, social: boolean, wantMixed: boolean): Weights {
-  const common = { streak: 10, streakSecond: 50, streakOver: 250, tally: 100, consecBye: 150, coplay: 1, adjOpponent: 20, adjPartner: 60, adjFour: 40 };
-  // 平衡：差 1 → 8，差 2 → 26，差 3 → 64，差 4 → 122，差 5 → 200（一次重复搭档 60、第二次再 +180）
-  // 美式：差 3 → 6，差 4 → 18，差 5 → 50，差 6 → 102，差 8 → 266（社交为主，差 ≤ 3 几乎不管；差 ≥ 6 的一边倒对局要拦）
-  const gap = social ? { gap: 2, gapKnee: 3, gapQuad: 10 } : { gap: 8, gapKnee: 1, gapQuad: 10 };
+function teamKeySorted(ids: number[]): string {
+  return [...ids].sort((x, y) => x - y).join(',');
+}
+
+function matchupKey(teamA: number[], teamB: number[]): string {
+  const ka = teamKeySorted(teamA);
+  const kb = teamKeySorted(teamB);
+  return ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+}
+
+function round1(x: number): number {
+  return Math.round(x * 10) / 10;
+}
+
+function round2(x: number): number {
+  return Math.round(x * 100) / 100;
+}
+
+function tri(c: number): number {
+  return (c * (c + 1)) / 2;
+}
+
+function isMale(g: Gender): boolean {
+  return g === Gender.MALE;
+}
+
+function isFemale(g: Gender): boolean {
+  return g === Gender.FEMALE;
+}
+
+function isSameSexViolation(g1: Gender, g2: Gender): boolean {
+  return (isMale(g1) && isMale(g2)) || (isFemale(g1) && isFemale(g2));
+}
+
+function minMixedViolationsForCounts(nM: number, nF: number, nU: number): number {
+  return Math.floor(Math.max(0, Math.abs(nM - nF) - nU) / 2);
+}
+
+// ============ 权重与体力策略 ============
+const LOCKED_PAIR_PENALTY = 200000;
+
+function baseWeightsFor(
+  teamSize: number,
+  mode: GroupMode,
+  rotation: RotationKind | undefined,
+  wantMixed: boolean,
+  balanceStyle: BalanceStyle,
+  activeCourts: number,
+  rounds: number,
+): Weights {
+  const isSocial = mode === GroupMode.ROTATION && rotation === RotationKind.AMERICANO;
+  const common = {
+    streak: 10,
+    streakSecond: 50,
+    streakOver: 250,
+    tally: 100,
+    consecBye: 150,
+    coplay: 1,
+    adjOpponent: 24,
+    adjPartner: 70,
+    adjFour: 45,
+  };
+  const gap = isSocial
+    ? { gap: 2, gapKnee: 3, gapQuad: 24 }
+    : { gap: 10, gapKnee: 1.5, gapQuad: 20 };
+
   if (teamSize === 1) {
-    // 单打的「对手」就是全部阵容：再碰一次的代价（100）介于差 3 与差 4 之间（平衡）；美式（60）介于差 5 与差 6 之间
-    return { ...common, ...gap, partner: 0, opponent: social ? 60 : 100, matchup: 0, four: 0, mixed: 0, mixShare: 0, spread: 0 };
+    const spreadSingle = mode === GroupMode.BALANCED && balanceStyle === 'TIERED' && activeCourts > 1 ? 5 : 0;
+    return {
+      ...common,
+      ...gap,
+      partner: 0,
+      opponent: isSocial ? 65 : 100,
+      matchup: 140,
+      four: 0,
+      mixed: 0,
+      mixShare: 0,
+      spread: spreadSingle,
+    };
   }
+
+  const tieredSpread =
+    mode === GroupMode.BALANCED && balanceStyle === 'TIERED' && activeCourts > 1 ? 5 : mode === GroupMode.BALANCED ? 2 : 0;
+  const partnerW = 70;
+  const mixedW = wantMixed ? Math.max(20000, partnerW * (rounds * rounds + rounds) * 4 + 5000) : 0;
+
   return {
     ...common,
     ...gap,
-    partner: 60,
-    opponent: 15,
-    matchup: 80,
-    four: 20,
-    mixed: wantMixed ? 300 : 0,
-    mixShare: wantMixed ? 40 : 0,
-    spread: social ? 0 : 2,
+    partner: partnerW,
+    opponent: 26,
+    matchup: 160,
+    four: 30,
+    mixed: mixedW,
+    mixShare: wantMixed ? 50 : 0,
+    spread: tieredSpread,
   };
 }
 
-/** 连续上场到第 s 轮时这一轮的体力代价；lb = 理论最短必然连打轮数 ceil(N/轮空数)−1 */
-function streakStep(w: Weights, s: number, lb: number): number {
+function streakStepCost(w: Weights, s: number, lb: number): number {
   if (s < lb) return 0;
   if (s === lb) return w.streak;
   if (s === lb + 1) return w.streak + w.streakSecond;
   return w.streak + w.streakSecond + w.streakOver;
 }
 
-/**
- * 逐轮轮空公平：维护 cum[p·R + k] = p 在第 0..k 轮的累计轮空数，要求 ∈ [⌊(k+1)·B/N⌋, ⌈(k+1)·B/N⌉]。
- * 「p 在 r1 歇、r2 打」与「q 在 r1 打、r2 歇」互换时，只有 [min, max) 这段轮次的累计数变化：p 与 q 一个 −1 一个 +1。
- */
+function gapPenalty(w: Weights, gap: number, doublesCliff: boolean): number {
+  const over = Math.max(0, gap - w.gapKnee);
+  const cliff = doublesCliff && gap > 2.8 ? 140 * (gap - 2.4) * (gap - 2.4) : 0;
+  return w.gap * gap + w.gapQuad * over * over + cliff;
+}
+
+// ============ PrefixFair（含起始不平衡修正，支持迟到优先） ============
 class PrefixFair {
   readonly cum: Int16Array;
   private readonly lo: Int16Array;
   private readonly hi: Int16Array;
-  constructor(N: number, private readonly R: number, B: number, isRest: (p: number, r: number) => boolean) {
+  constructor(
+    N: number,
+    private readonly R: number,
+    B: number,
+    isRest: (p: number, r: number) => boolean,
+  ) {
     this.cum = new Int16Array(N * R);
     this.lo = new Int16Array(R);
     this.hi = new Int16Array(R);
@@ -199,11 +305,10 @@ class PrefixFair {
       }
     }
   }
-  /** p 原本 r1 歇 r2 打、q 原本 r1 打 r2 歇；互换后是否仍逐轮公平 */
   swapOk(p: number, q: number, r1: number, r2: number): boolean {
     const a = Math.min(r1, r2);
     const b = Math.max(r1, r2);
-    const dp = r1 < r2 ? -1 : 1; // r1 在前：p 这段少歇一次
+    const dp = r1 < r2 ? -1 : 1;
     const R = this.R;
     for (let k = a; k < b; k++) {
       const cp = this.cum[p * R + k] + dp;
@@ -224,1548 +329,1575 @@ class PrefixFair {
   }
 }
 
-function gapCost(w: Weights, gap: number): number {
-  const over = Math.max(0, gap - w.gapKnee);
-  return w.gap * gap + w.gapQuad * over * over;
+// ============ 从已打/已锁定轮次构建增量历史 ============
+export function buildHistoryFromRounds(
+  players: EnginePlayer[],
+  fixedRounds: EngineRound[],
+): ScheduleHistory {
+  const playedCount: Record<number, number> = {};
+  const byeCount: Record<number, number> = {};
+  const streak: Record<number, number> = {};
+  const mixedViolCount: Record<number, number> = {};
+  const partnerCount: Record<string, number> = {};
+  const opponentCount: Record<string, number> = {};
+  const fourCount: Record<string, number> = {};
+  const matchupCount: Record<string, number> = {};
+  let lastByes: number[] = [];
+  let prevRoundMatchups: Array<{ teams: [number[], number[]] }> = [];
+
+  const gMap = new Map<number, Gender>(players.map((p) => [p.id, p.gender]));
+  for (const p of players) {
+    playedCount[p.id] = 0;
+    byeCount[p.id] = 0;
+    streak[p.id] = 0;
+    mixedViolCount[p.id] = 0;
+  }
+
+  for (const round of fixedRounds) {
+    const activeSet = new Set<number>();
+    const curMatchups: Array<{ teams: [number[], number[]] }> = [];
+
+    for (const m of round.matches) {
+      const a = m.teamA.ids;
+      const b = m.teamB.ids;
+      curMatchups.push({ teams: [[...a], [...b]] });
+
+      for (const id of a) {
+        activeSet.add(id);
+        playedCount[id] = (playedCount[id] ?? 0) + 1;
+      }
+      for (const id of b) {
+        activeSet.add(id);
+        playedCount[id] = (playedCount[id] ?? 0) + 1;
+      }
+
+      if (a.length === 2) {
+        const pk = extPairKey(a[0], a[1]);
+        partnerCount[pk] = (partnerCount[pk] ?? 0) + 1;
+        const g0 = gMap.get(a[0]) ?? Gender.UNKNOWN;
+        const g1 = gMap.get(a[1]) ?? Gender.UNKNOWN;
+        if (isSameSexViolation(g0, g1)) {
+          mixedViolCount[a[0]] = (mixedViolCount[a[0]] ?? 0) + 1;
+          mixedViolCount[a[1]] = (mixedViolCount[a[1]] ?? 0) + 1;
+        }
+      }
+      if (b.length === 2) {
+        const pk = extPairKey(b[0], b[1]);
+        partnerCount[pk] = (partnerCount[pk] ?? 0) + 1;
+        const g0 = gMap.get(b[0]) ?? Gender.UNKNOWN;
+        const g1 = gMap.get(b[1]) ?? Gender.UNKNOWN;
+        if (isSameSexViolation(g0, g1)) {
+          mixedViolCount[b[0]] = (mixedViolCount[b[0]] ?? 0) + 1;
+          mixedViolCount[b[1]] = (mixedViolCount[b[1]] ?? 0) + 1;
+        }
+      }
+
+      for (const pa of a) {
+        for (const pb of b) {
+          const ok = extPairKey(pa, pb);
+          opponentCount[ok] = (opponentCount[ok] ?? 0) + 1;
+        }
+      }
+
+      const all = [...a, ...b];
+      if (all.length === 4) {
+        const fk = fourKeySorted(all);
+        fourCount[fk] = (fourCount[fk] ?? 0) + 1;
+      }
+      const mk = matchupKey(a, b);
+      matchupCount[mk] = (matchupCount[mk] ?? 0) + 1;
+    }
+
+    const byeSet = new Set(round.byes);
+    for (const p of players) {
+      if (activeSet.has(p.id)) {
+        streak[p.id] = (streak[p.id] ?? 0) + 1;
+      } else {
+        streak[p.id] = 0;
+        if (byeSet.has(p.id)) {
+          byeCount[p.id] = (byeCount[p.id] ?? 0) + 1;
+        }
+      }
+    }
+    lastByes = [...round.byes];
+    prevRoundMatchups = curMatchups;
+  }
+
+  return {
+    playedCount,
+    byeCount,
+    streak,
+    lastByes,
+    partnerCount,
+    opponentCount,
+    fourCount,
+    matchupCount,
+    mixedViolCount,
+    prevRoundMatchups,
+  };
 }
 
-/** 择优质量函数里可以关掉的目标（仅评测对照实验用） */
-export type QualityTerm = 'gap' | 'repeat' | 'fatigue';
-const NO_TERMS_OFF: ReadonlySet<QualityTerm> = new Set();
+// ============ 内部紧凑工作表示 ============
+interface InternalMatch {
+  teamA: number[];
+  teamB: number[];
+}
 
-/** 多起点的权重侧重（乘数） */
+interface InternalRound {
+  matches: InternalMatch[];
+  byes: number[];
+}
+
+interface Context {
+  N: number;
+  R: number;
+  teamSize: number;
+  perCourt: number;
+  activeCourts: number;
+  activeSlots: number;
+  byeCount: number;
+  mode: GroupMode;
+  rotation?: RotationKind;
+  hasStandings: boolean;
+  wantMixed: boolean;
+  balanceStyle: BalanceStyle;
+  prioritizeLate: boolean;
+  hasExternalHistory: boolean;
+  lbStreak: number;
+  weights: number[]; // player index 0..N-1 -> skill weight
+  rating: number[]; // player index 0..N-1 -> standings or skill weight (for Mexicano)
+  normRating: number[]; // 归一化到 [1, 6] 的积分（墨式场内配对算实力差用）
+  genders: Gender[];
+  partnerLock: Int32Array; // partnerLock[p] = q or -1
+  basePlayed: Int32Array;
+  baseByes: Int32Array;
+  baseStreak: Int32Array;
+  baseLastBye: Uint8Array;
+  baseMixViol: Int32Array;
+  basePartner: Map<number, number>;
+  baseOpponent: Map<number, number>;
+  baseFour: Map<string, number>;
+  baseMatchup: Map<string, number>;
+  prevRoundMatchups: Array<{ teams: [number[], number[]] }>;
+  extIds: number[];
+}
+
+function buildContext(
+  inputPlayers: EnginePlayer[],
+  settings: EngineSettings,
+  history?: ScheduleHistory,
+  tuning?: EngineTuning,
+): { ctx: Context; baseWeights: Weights; qualityOff: ReadonlySet<QualityTerm> } {
+  const N = inputPlayers.length;
+  const teamSize = settings.playType === PlayType.DOUBLES ? 2 : 1;
+  const perCourt = teamSize * 2;
+  const courtCount = Math.floor(settings.courtCount);
+  const activeCourts = Math.min(Math.max(0, courtCount), Math.floor(N / perCourt));
+  const activeSlots = activeCourts * perCourt;
+  const byeCount = N - activeSlots;
+  const R = Math.max(0, Math.floor(settings.rounds));
+  const wantMixed = Boolean(settings.mixedDoubles && teamSize === 2);
+  const balanceStyle: BalanceStyle = settings.balanceStyle ?? 'TIERED';
+
+  const idToIdx = new Map<number, number>();
+  inputPlayers.forEach((p, idx) => idToIdx.set(p.id, idx));
+
+  const weightsArr = inputPlayers.map((p) => p.weight);
+  let ratingArr = [...weightsArr];
+  let normRatingArr = [...weightsArr];
+  let hasStandings = false;
+
+  if (settings.standings) {
+    const known = inputPlayers
+      .map((p) => settings.standings![p.id])
+      .filter((v): v is number => v != null && Number.isFinite(v));
+    if (known.length > 0) {
+      hasStandings = true;
+      const sorted = [...known].sort((a, b) => a - b);
+      const median =
+        sorted.length % 2
+          ? sorted[(sorted.length - 1) / 2]
+          : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+      ratingArr = inputPlayers.map((p) => settings.standings![p.id] ?? median);
+      const minR = Math.min(...ratingArr);
+      const maxR = Math.max(...ratingArr);
+      normRatingArr = ratingArr.map((v) => (maxR === minR ? 3.5 : 1 + (5 * (v - minR)) / (maxR - minR)));
+    }
+  }
+
+  const partnerLock = new Int32Array(N).fill(-1);
+  if (teamSize === 2 && settings.lockedPairs?.length) {
+    for (const [extA, extB] of settings.lockedPairs) {
+      const a = idToIdx.get(extA);
+      const b = idToIdx.get(extB);
+      if (a == null || b == null || a === b) continue;
+      if (partnerLock[a] !== -1 || partnerLock[b] !== -1) continue;
+      partnerLock[a] = b;
+      partnerLock[b] = a;
+    }
+  }
+
+  const basePlayed = new Int32Array(N);
+  const baseByes = new Int32Array(N);
+  const baseStreak = new Int32Array(N);
+  const baseLastBye = new Uint8Array(N);
+  const baseMixViol = new Int32Array(N);
+  const basePartner = new Map<number, number>();
+  const baseOpponent = new Map<number, number>();
+  const baseFour = new Map<string, number>();
+  const baseMatchup = new Map<string, number>();
+  const prevRoundMatchups: Array<{ teams: [number[], number[]] }> = [];
+
+  if (history) {
+    const lastByeSet = new Set(history.lastByes);
+    inputPlayers.forEach((p, i) => {
+      basePlayed[i] = history.playedCount[p.id] ?? 0;
+      baseByes[i] = history.byeCount[p.id] ?? 0;
+      baseStreak[i] = history.streak[p.id] ?? 0;
+      baseLastBye[i] = lastByeSet.has(p.id) ? 1 : 0;
+      baseMixViol[i] = history.mixedViolCount[p.id] ?? 0;
+    });
+    for (const [k, v] of Object.entries(history.partnerCount)) {
+      const [sa, sb] = k.split('-').map(Number);
+      const ia = idToIdx.get(sa);
+      const ib = idToIdx.get(sb);
+      if (ia != null && ib != null && ia !== ib && v > 0) {
+        basePartner.set(pairIdx(ia, ib, N), v);
+      }
+    }
+    for (const [k, v] of Object.entries(history.opponentCount)) {
+      const [sa, sb] = k.split('-').map(Number);
+      const ia = idToIdx.get(sa);
+      const ib = idToIdx.get(sb);
+      if (ia != null && ib != null && ia !== ib && v > 0) {
+        baseOpponent.set(pairIdx(ia, ib, N), v);
+      }
+    }
+    for (const [k, v] of Object.entries(history.fourCount)) {
+      const mapped = k
+        .split('-')
+        .map((s) => idToIdx.get(Number(s)))
+        .filter((x): x is number => x != null);
+      if (mapped.length === 4 && v > 0) {
+        baseFour.set(fourKeySorted(mapped), v);
+      }
+    }
+    for (const [k, v] of Object.entries(history.matchupCount)) {
+      const [ta, tb] = k.split('|');
+      if (!ta || !tb || v <= 0) continue;
+      const ma = ta
+        .split(',')
+        .map((s) => idToIdx.get(Number(s)))
+        .filter((x): x is number => x != null);
+      const mb = tb
+        .split(',')
+        .map((s) => idToIdx.get(Number(s)))
+        .filter((x): x is number => x != null);
+      if (ma.length === teamSize && mb.length === teamSize) {
+        baseMatchup.set(matchupKey(ma, mb), v);
+      }
+    }
+    for (const pm of history.prevRoundMatchups) {
+      const ma = pm.teams[0].map((id) => idToIdx.get(id)).filter((x): x is number => x != null);
+      const mb = pm.teams[1].map((id) => idToIdx.get(id)).filter((x): x is number => x != null);
+      if (ma.length === teamSize && mb.length === teamSize) {
+        prevRoundMatchups.push({ teams: [ma, mb] });
+      }
+    }
+  }
+
+  const lbStreak = byeCount === 0 ? Math.max(1, R) : Math.max(1, Math.ceil(N / byeCount) - 1);
+  const rawW = baseWeightsFor(teamSize, settings.mode, settings.rotation, wantMixed, balanceStyle, activeCourts, R);
+  const baseWeights: Weights = tuning?.weights ? { ...rawW, ...tuning.weights } : rawW;
+  const qualityOff = new Set<QualityTerm>(tuning?.qualityOff ?? []);
+
+  return {
+    ctx: {
+      N,
+      R,
+      teamSize,
+      perCourt,
+      activeCourts,
+      activeSlots,
+      byeCount,
+      mode: settings.mode,
+      rotation: settings.rotation,
+      hasStandings,
+      wantMixed,
+      balanceStyle,
+      prioritizeLate: Boolean(settings.prioritizeLate),
+      hasExternalHistory: Boolean(history),
+      lbStreak,
+      weights: weightsArr,
+      rating: ratingArr,
+      normRating: normRatingArr,
+      genders: inputPlayers.map((p) => p.gender),
+      partnerLock,
+      basePlayed,
+      baseByes,
+      baseStreak,
+      baseLastBye,
+      baseMixViol,
+      basePartner,
+      baseOpponent,
+      baseFour,
+      baseMatchup,
+      prevRoundMatchups,
+      extIds: inputPlayers.map((p) => p.id),
+    },
+    baseWeights,
+    qualityOff,
+  };
+}
+
+// ============ 权威单入口赛程评估器（Metrics + Quality + Cost）============
+interface EvalResult {
+  metrics: EngineMetrics;
+  maxGap: number;
+  overGapCount: number;
+  streakOverEvents: number;
+  consecByeEvents: number;
+  lockedPairBreaks: number;
+  mixViolFairnessPenalty: number;
+  unscaledCost: number;
+}
+
+function matchStrengthGap(ctx: Context, a: number[], b: number[]): number {
+  const sA = effectiveTeamStrength(
+    a.map((i) => ctx.weights[i]),
+    ctx.teamSize === 1,
+  );
+  const sB = effectiveTeamStrength(
+    b.map((i) => ctx.weights[i]),
+    ctx.teamSize === 1,
+  );
+  return round1(Math.abs(sA - sB));
+}
+
+function matchScoreGap(ctx: Context, a: number[], b: number[]): number {
+  const useStandings = ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO && ctx.hasStandings;
+  const vec = useStandings ? ctx.normRating : ctx.weights;
+  const sA = effectiveTeamStrength(
+    a.map((i) => vec[i]),
+    ctx.teamSize === 1,
+  );
+  const sB = effectiveTeamStrength(
+    b.map((i) => vec[i]),
+    ctx.teamSize === 1,
+  );
+  return round1(Math.abs(sA - sB));
+}
+
+function courtSpreadCost(ctx: Context, ids: number[]): number {
+  if (ids.length < 2) return 0;
+  let minW = Infinity;
+  let maxW = -Infinity;
+  for (const id of ids) {
+    const w = ctx.weights[id];
+    if (w < minW) minW = w;
+    if (w > maxW) maxW = w;
+  }
+  return maxW - minW;
+}
+
+function evaluateRounds(ctx: Context, rounds: InternalRound[], w: Weights): EvalResult {
+  const { N, basePlayed, baseByes, baseStreak, baseLastBye, baseMixViol } = ctx;
+  const played = new Int32Array(basePlayed);
+  const byes = new Int32Array(baseByes);
+  const streak = new Int32Array(baseStreak);
+  const maxStreak = new Int32Array(N);
+  const lastBye = new Uint8Array(baseLastBye);
+  const mixViol = new Int32Array(baseMixViol);
+
+  const partnerMap = new Map(ctx.basePartner);
+  const opponentMap = new Map(ctx.baseOpponent);
+  const fourMap = new Map(ctx.baseFour);
+  const matchupMap = new Map(ctx.baseMatchup);
+
+  let repeatPartnerPairs = 0;
+  let repeatOpponentPairs = 0;
+  let mixedViolations = 0;
+  let sameMatchupRepeats = 0;
+  let maxPartnerCount = 0;
+  let maxOpponentCount = 0;
+  let totalGap = 0;
+  let maxGap = 0;
+  let overGapCount = 0;
+  let totalMatches = 0;
+  let streakOverEvents = 0;
+  let consecByeEvents = 0;
+  let lockedPairBreaks = 0;
+  let cost = 0;
+  const isBalancedMode = ctx.mode === GroupMode.BALANCED || (ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO);
+
+  let prevFours = new Set<string>();
+  let prevOpps = new Set<number>();
+  let prevPartners = new Set<number>();
+  if (ctx.prevRoundMatchups.length > 0) {
+    for (const pm of ctx.prevRoundMatchups) {
+      const [pa, pb] = pm.teams;
+      if (ctx.teamSize === 2) {
+        prevPartners.add(pairIdx(pa[0], pa[1], N));
+        prevPartners.add(pairIdx(pb[0], pb[1], N));
+        prevFours.add(fourKeySorted([...pa, ...pb]));
+      }
+      for (const a of pa) {
+        for (const b of pb) {
+          prevOpps.add(pairIdx(a, b, N));
+        }
+      }
+    }
+  }
+
+  for (const r of rounds) {
+    const activeSet = new Set<number>();
+    const curFours = new Set<string>();
+    const curOpps = new Set<number>();
+    const curPartners = new Set<number>();
+
+    for (const m of r.matches) {
+      totalMatches++;
+      const a = m.teamA;
+      const b = m.teamB;
+      const all = [...a, ...b];
+      for (const p of all) activeSet.add(p);
+
+      // 实力差 + 同场层级跨度
+      const gap = matchStrengthGap(ctx, a, b);
+      totalGap += gap;
+      if (gap > maxGap) maxGap = gap;
+      if (ctx.mode === GroupMode.BALANCED && gap > 3.0) overGapCount++;
+      const scoreGap = matchScoreGap(ctx, a, b);
+      cost += gapPenalty(w, scoreGap, ctx.teamSize === 2 && isBalancedMode);
+      if (w.spread > 0 && ctx.teamSize === 2) {
+        cost += w.spread * courtSpreadCost(ctx, all);
+      }
+
+      // 完全同阵容
+      const mk = matchupKey(a, b);
+      const prevMc = matchupMap.get(mk) ?? 0;
+      if (prevMc >= 1) {
+        sameMatchupRepeats++;
+        cost += w.matchup * (prevMc + 1);
+      }
+      matchupMap.set(mk, prevMc + 1);
+
+      // 混双 & 搭档 & 固搭
+      if (ctx.teamSize === 2) {
+        for (const team of [a, b]) {
+          const [p0, p1] = team;
+          const pk = pairIdx(p0, p1, N);
+          const pc = partnerMap.get(pk) ?? 0;
+          if (pc >= 1) {
+            repeatPartnerPairs++;
+            cost += w.partner * (pc * pc + pc);
+          }
+          partnerMap.set(pk, pc + 1);
+          if (pc + 1 > maxPartnerCount) maxPartnerCount = pc + 1;
+          if (prevPartners.has(pk)) cost += w.adjPartner;
+          curPartners.add(pk);
+
+          if (ctx.wantMixed && isSameSexViolation(ctx.genders[p0], ctx.genders[p1])) {
+            mixedViolations++;
+            const v0 = mixViol[p0]++;
+            const v1 = mixViol[p1]++;
+            cost += w.mixed + w.mixShare * (tri(v0) + tri(v1));
+          }
+        }
+
+        const fk = fourKeySorted(all);
+        const fc = fourMap.get(fk) ?? 0;
+        if (fc >= 1) {
+          cost += w.four * (fc + 1);
+        }
+        fourMap.set(fk, fc + 1);
+        if (prevFours.has(fk)) cost += w.adjFour;
+        curFours.add(fk);
+      }
+
+      // 对手计数
+      for (const p0 of a) {
+        for (const p1 of b) {
+          const ok = pairIdx(p0, p1, N);
+          const oc = opponentMap.get(ok) ?? 0;
+          if (oc >= 1) {
+            repeatOpponentPairs++;
+            cost += oc >= 3 ? w.opponent * oc * oc * 12 : w.opponent * (oc * oc + oc);
+          }
+          opponentMap.set(ok, oc + 1);
+          if (oc + 1 > maxOpponentCount) maxOpponentCount = oc + 1;
+          if (prevOpps.has(ok)) cost += w.adjOpponent;
+          curOpps.add(ok);
+        }
+      }
+    }
+
+    // 检查本轮固搭同队约束
+    if (ctx.teamSize === 2) {
+      for (const m of r.matches) {
+        const checkTeam = (team: number[], other: number[]) => {
+          for (const p of team) {
+            const mate = ctx.partnerLock[p];
+            if (mate !== -1 && mate > p && !team.includes(mate) && (other.includes(mate) || activeSet.has(mate))) {
+              lockedPairBreaks++;
+              cost += LOCKED_PAIR_PENALTY;
+            }
+          }
+        };
+        checkTeam(m.teamA, m.teamB);
+        checkTeam(m.teamB, m.teamA);
+      }
+    }
+
+    // 轮空与连打
+    const byeSet = new Set(r.byes);
+    for (let p = 0; p < N; p++) {
+      if (activeSet.has(p)) {
+        played[p]++;
+        streak[p]++;
+        if (streak[p] > maxStreak[p]) maxStreak[p] = streak[p];
+        lastBye[p] = 0;
+        cost += streakStepCost(w, streak[p], ctx.lbStreak);
+        if (streak[p] > ctx.lbStreak + 1) streakOverEvents++;
+      } else {
+        streak[p] = 0;
+        if (byeSet.has(p)) {
+          const prevB = byes[p]++;
+          cost += w.tally * prevB;
+          if (lastBye[p]) {
+            consecByeEvents++;
+            cost += w.consecBye;
+          }
+          lastBye[p] = 1;
+        }
+      }
+    }
+
+    prevFours = curFours;
+    prevOpps = curOpps;
+    prevPartners = curPartners;
+  }
+
+  // 本次生成的实际出场区间（非外部历史总和，用于本段调度 metrics 对账）
+  const localApps = new Int32Array(N);
+  for (const r of rounds) {
+    for (const m of r.matches) {
+      for (const id of m.teamA) localApps[id]++;
+      for (const id of m.teamB) localApps[id]++;
+    }
+  }
+  let appMin = rounds.length > 0 ? Infinity : 0;
+  let appMax = 0;
+  let maxConsec = 0;
+  for (let p = 0; p < N; p++) {
+    if (localApps[p] < appMin) appMin = localApps[p];
+    if (localApps[p] > appMax) appMax = localApps[p];
+    if (maxStreak[p] > maxConsec) maxConsec = maxStreak[p];
+  }
+
+  // 混双同性别违例均摊度（方差惩罚）
+  let mixViolFairnessPenalty = 0;
+  if (ctx.wantMixed) {
+    const sumViol = (arr: number[]) => {
+      if (arr.length <= 1) return 0;
+      let maxV = 0;
+      let minV = Infinity;
+      for (const v of arr) {
+        if (v > maxV) maxV = v;
+        if (v < minV) minV = v;
+      }
+      return Math.max(0, maxV - minV - 1) * 50 + arr.reduce((s, v) => s + v * v, 0);
+    };
+    const mViols: number[] = [];
+    const fViols: number[] = [];
+    for (let p = 0; p < N; p++) {
+      if (isMale(ctx.genders[p])) mViols.push(mixViol[p]);
+      else if (isFemale(ctx.genders[p])) fViols.push(mixViol[p]);
+    }
+    mixViolFairnessPenalty = sumViol(mViols) + sumViol(fViols);
+  }
+
+  // 单打对手去重指标对齐 metrics.maxOpponentCount & partner=0
+  const metrics: EngineMetrics = {
+    totalMatches,
+    rounds: rounds.length,
+    appearancesMin: appMin === Infinity ? 0 : appMin,
+    appearancesMax: appMax,
+    byePerRound: ctx.byeCount,
+    repeatPartnerPairs,
+    repeatOpponentPairs,
+    mixedViolations,
+    maxConsecutivePlays: maxConsec,
+    sameMatchupRepeats,
+    maxPartnerCount: ctx.teamSize === 1 ? 0 : maxPartnerCount,
+    maxOpponentCount,
+    avgStrengthGap: totalMatches > 0 ? round2(totalGap / totalMatches) : 0,
+  };
+
+  return {
+    metrics,
+    maxGap,
+    overGapCount,
+    streakOverEvents,
+    consecByeEvents,
+    lockedPairBreaks,
+    mixViolFairnessPenalty,
+    unscaledCost: cost,
+  };
+}
+
+// ============ 多目标择优比较器 ============
+function isBetterEval(
+  a: EvalResult,
+  b: EvalResult,
+  qualityOff: ReadonlySet<QualityTerm>,
+  N: number,
+  R: number,
+  activeSlots: number,
+  mode: GroupMode,
+  teamSize: number,
+): boolean {
+  // 0. 固搭硬保证
+  if (a.lockedPairBreaks !== b.lockedPairBreaks) return a.lockedPairBreaks < b.lockedPairBreaks;
+
+  // 1. 轮空 / 出场公平差
+  const appSpreadA = a.metrics.appearancesMax - a.metrics.appearancesMin;
+  const appSpreadB = b.metrics.appearancesMax - b.metrics.appearancesMin;
+  if (appSpreadA !== appSpreadB) return appSpreadA < appSpreadB;
+
+  // 2. 体力：超下界连打 & 连续轮空
+  if (!qualityOff.has('fatigue')) {
+    if (a.streakOverEvents !== b.streakOverEvents) return a.streakOverEvents < b.streakOverEvents;
+    if (a.consecByeEvents !== b.consecByeEvents) return a.consecByeEvents < b.consecByeEvents;
+    if (a.metrics.maxConsecutivePlays !== b.metrics.maxConsecutivePlays) {
+      return a.metrics.maxConsecutivePlays < b.metrics.maxConsecutivePlays;
+    }
+  }
+
+  // 3. 混双总违例 & 同性均摊
+  if (a.metrics.mixedViolations !== b.metrics.mixedViolations) {
+    return a.metrics.mixedViolations < b.metrics.mixedViolations;
+  }
+  if (a.mixViolFairnessPenalty !== b.mixViolFairnessPenalty) {
+    return a.mixViolFairnessPenalty < b.mixViolFairnessPenalty;
+  }
+
+  // 3.5 双打平衡模式实力差超阈值 (> 3.0) 门槛；美式社交拦住极端一边倒 (> 7.4)
+  if (!qualityOff.has('gap')) {
+    if (mode === GroupMode.BALANCED && teamSize === 2 && a.overGapCount !== b.overGapCount) {
+      return a.overGapCount < b.overGapCount;
+    }
+    const stompA = a.maxGap >= 7.5 ? 1 : 0;
+    const stompB = b.maxGap >= 7.5 ? 1 : 0;
+    if (stompA !== stompB) return stompA < stompB;
+  }
+
+  // 4. 重复约束：整场原样重演 -> 搭档重复 -> 对手重复
+  if (!qualityOff.has('repeat')) {
+    if (a.metrics.sameMatchupRepeats !== b.metrics.sameMatchupRepeats) {
+      return a.metrics.sameMatchupRepeats < b.metrics.sameMatchupRepeats;
+    }
+    const maxSlots = R * activeSlots;
+    if (maxSlots <= 160) {
+      if (a.metrics.repeatPartnerPairs !== b.metrics.repeatPartnerPairs) {
+        return a.metrics.repeatPartnerPairs < b.metrics.repeatPartnerPairs;
+      }
+      if (a.metrics.maxPartnerCount !== b.metrics.maxPartnerCount) {
+        return a.metrics.maxPartnerCount < b.metrics.maxPartnerCount;
+      }
+      if (a.metrics.maxOpponentCount !== b.metrics.maxOpponentCount) {
+        return a.metrics.maxOpponentCount < b.metrics.maxOpponentCount;
+      }
+      if (a.metrics.repeatOpponentPairs !== b.metrics.repeatOpponentPairs) {
+        return a.metrics.repeatOpponentPairs < b.metrics.repeatOpponentPairs;
+      }
+    }
+  }
+
+  // 5. 实力差
+  if (!qualityOff.has('gap') && a.metrics.avgStrengthGap !== b.metrics.avgStrengthGap) {
+    if (Math.abs(a.metrics.avgStrengthGap - b.metrics.avgStrengthGap) > 0.25) {
+      return a.metrics.avgStrengthGap < b.metrics.avgStrengthGap;
+    }
+  }
+
+  // 6. 综合代价兜底
+  return a.unscaledCost < b.unscaledCost;
+}
+
+// ============ 选定每轮轮空集合 ============
+interface RunningState {
+  played: Int32Array;
+  byes: Int32Array;
+  streak: Int32Array;
+  lastBye: Uint8Array;
+  mixViol: Int32Array;
+  partner: Map<number, number>;
+  opponent: Map<number, number>;
+  four: Map<string, number>;
+  matchup: Map<string, number>;
+  prevPartners: Set<number>;
+  prevOpps: Set<number>;
+  prevFours: Set<string>;
+}
+
+function createInitialState(ctx: Context): RunningState {
+  const prevPartners = new Set<number>();
+  const prevOpps = new Set<number>();
+  const prevFours = new Set<string>();
+  for (const pm of ctx.prevRoundMatchups) {
+    const [pa, pb] = pm.teams;
+    if (ctx.teamSize === 2) {
+      prevPartners.add(pairIdx(pa[0], pa[1], ctx.N));
+      prevPartners.add(pairIdx(pb[0], pb[1], ctx.N));
+      prevFours.add(fourKeySorted([...pa, ...pb]));
+    }
+    for (const a of pa) for (const b of pb) prevOpps.add(pairIdx(a, b, ctx.N));
+  }
+  return {
+    played: new Int32Array(ctx.basePlayed),
+    byes: new Int32Array(ctx.baseByes),
+    streak: new Int32Array(ctx.baseStreak),
+    lastBye: new Uint8Array(ctx.baseLastBye),
+    mixViol: new Int32Array(ctx.baseMixViol),
+    partner: new Map(ctx.basePartner),
+    opponent: new Map(ctx.baseOpponent),
+    four: new Map(ctx.baseFour),
+    matchup: new Map(ctx.baseMatchup),
+    prevPartners,
+    prevOpps,
+    prevFours,
+  };
+}
+
+function chooseRoundByes(
+  ctx: Context,
+  state: RunningState,
+  w: Weights,
+  rng: () => number,
+): { active: number[]; byes: number[] } {
+  const { N, byeCount } = ctx;
+  if (byeCount === 0) {
+    return { active: Array.from({ length: N }, (_, i) => i), byes: [] };
+  }
+
+  // 基础轮空评分（小者优先歇）：
+  // 1) 若 prioritizeLate 或有历史，先比较 played 次数（出战多的人优先轮空，迟到出战少的人优先上场）
+  // 2) 非 prioritizeLate：常规比已轮空次数 byes[p]（轮空少者先歇，保证累计轮空均匀）
+  // 3) 上一轮刚歇过的尽量不再连歇 (+consecBye)
+  // 4) 连打高/快到 lbStreak 的优先歇，防止超长连打
+  // 5) 墨式：积分越高越尽量晚点歇/仅按公平轮空次数限制
+  // 6) 相同分用随机数彻底打散，消除对报名顺序的偏倚 (C12)
+  const randJitter = new Float64Array(N);
+  for (let i = 0; i < N; i++) randJitter[i] = rng();
+
+  const scoreForRest = (p: number): number => {
+    let s = 0;
+    if (ctx.prioritizeLate && ctx.hasExternalHistory) {
+      // played 越少，越不该歇（分数越高）；played 越多越该歇
+      s -= state.played[p] * 10000;
+    } else {
+      // 已轮空越少越该歇
+      s += state.byes[p] * 10000;
+    }
+    if (state.lastBye[p]) s += 3000;
+    if (state.streak[p] >= ctx.lbStreak) s -= 400 + (state.streak[p] - ctx.lbStreak) * 500;
+    if (ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO && ctx.hasStandings) {
+      // 同轮空次下让积分低者先轮空？注意 PrefixFair/byes 已主导公平，仅作极微 tie-break 避免破坏 C12
+      s += ctx.rating[p] * 0.001;
+    }
+    s += randJitter[p];
+    return s;
+  };
+
+  // 先按 scoreForRest 升序排，前 byeCount 个为初始候补轮空组
+  const candidates = Array.from({ length: N }, (_, i) => i).sort((a, b) => scoreForRest(a) - scoreForRest(b));
+  const byeSet = new Set(candidates.slice(0, byeCount));
+
+  // 如果开混双且男女不均等，在同累计轮空档内微调谁轮空，以达到该轮最小违例下界 (C5 / C7)
+  if (ctx.wantMixed) {
+    let nM = 0;
+    let nF = 0;
+    let nU = 0;
+    for (let p = 0; p < N; p++) {
+      if (byeSet.has(p)) continue;
+      if (isMale(ctx.genders[p])) nM++;
+      else if (isFemale(ctx.genders[p])) nF++;
+      else nU++;
+    }
+    let curViol = minMixedViolationsForCounts(nM, nF, nU);
+
+    if (curViol > 0) {
+      let minBye = Infinity;
+      for (const b of byeSet) minBye = Math.min(minBye, state.byes[b]);
+      // 尝试用相同或不超过 minBye 的上场者与轮空者互换
+      let improved = true;
+      while (improved && curViol > 0) {
+        improved = false;
+        let bestSwap: [number, number] | null = null;
+        let bestViol = curViol;
+
+        for (const outP of byeSet) {
+          for (let inP = 0; inP < N; inP++) {
+            if (byeSet.has(inP)) continue;
+            if (!ctx.prioritizeLate && state.byes[inP] > state.byes[outP]) continue;
+            if (state.lastBye[inP]) continue;
+
+            const dM = (isMale(ctx.genders[outP]) ? 1 : 0) - (isMale(ctx.genders[inP]) ? 1 : 0);
+            const dF = (isFemale(ctx.genders[outP]) ? 1 : 0) - (isFemale(ctx.genders[inP]) ? 1 : 0);
+            const dU =
+              (ctx.genders[outP] === Gender.UNKNOWN ? 1 : 0) -
+              (ctx.genders[inP] === Gender.UNKNOWN ? 1 : 0);
+            const nextV = minMixedViolationsForCounts(nM + dM, nF + dF, nU + dU);
+            if (nextV < bestViol) {
+              bestViol = nextV;
+              bestSwap = [outP, inP];
+            }
+          }
+        }
+        if (bestSwap) {
+          const [outP, inP] = bestSwap;
+          byeSet.delete(outP);
+          byeSet.add(inP);
+          nM += (isMale(ctx.genders[outP]) ? 1 : 0) - (isMale(ctx.genders[inP]) ? 1 : 0);
+          nF += (isFemale(ctx.genders[outP]) ? 1 : 0) - (isFemale(ctx.genders[inP]) ? 1 : 0);
+          nU +=
+            (ctx.genders[outP] === Gender.UNKNOWN ? 1 : 0) -
+            (ctx.genders[inP] === Gender.UNKNOWN ? 1 : 0);
+          curViol = bestViol;
+          improved = true;
+        }
+      }
+    }
+  }
+
+  // 若有固搭，且其中一人在轮空、另一人在场，尽量在同轮空次数下把固搭凑齐一起打或一起歇
+  if (ctx.teamSize === 2) {
+    for (let p = 0; p < N; p++) {
+      const mate = ctx.partnerLock[p];
+      if (mate !== -1 && mate > p && byeSet.has(p) !== byeSet.has(mate)) {
+        const resting = byeSet.has(p) ? p : mate;
+        const playing = byeSet.has(p) ? mate : p;
+        // 寻找另一名未锁定且轮空数相同或相近的替换 resting 休息，让固搭一起上场
+        for (let alt = 0; alt < N; alt++) {
+          if (byeSet.has(alt) || alt === playing) continue;
+          if (ctx.partnerLock[alt] !== -1 && !byeSet.has(ctx.partnerLock[alt])) continue;
+          if (!ctx.prioritizeLate && state.byes[alt] > state.byes[resting]) continue;
+          byeSet.delete(resting);
+          byeSet.add(alt);
+          break;
+        }
+      }
+    }
+  }
+
+  const active: number[] = [];
+  const byes: number[] = [];
+  for (let p = 0; p < N; p++) {
+    if (byeSet.has(p)) byes.push(p);
+    else active.push(p);
+  }
+  return { active, byes };
+}
+
+// ============ 单场最优拆队与场次增量代价 ============
+function scoreCourtMatch(
+  ctx: Context,
+  state: RunningState,
+  w: Weights,
+  a: number[],
+  b: number[],
+): number {
+  const N = ctx.N;
+  const isBalancedMode = ctx.mode === GroupMode.BALANCED || (ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO);
+  const gap = matchScoreGap(ctx, a, b);
+  let cost = gapPenalty(w, gap, ctx.teamSize === 2 && isBalancedMode);
+
+  if (ctx.teamSize === 1) {
+    const p0 = a[0];
+    const p1 = b[0];
+    const ok = pairIdx(p0, p1, N);
+    const oc = state.opponent.get(ok) ?? 0;
+    if (oc >= 1) cost += oc >= 3 ? w.opponent * oc * oc * 12 : w.opponent * (oc * oc + oc);
+    if (state.prevOpps.has(ok)) cost += w.adjOpponent;
+    const mk = matchupKey(a, b);
+    const mc = state.matchup.get(mk) ?? 0;
+    if (mc >= 1) cost += w.matchup * (mc + 1);
+    return cost;
+  }
+
+  const all = [a[0], a[1], b[0], b[1]];
+  if (w.spread > 0) cost += w.spread * courtSpreadCost(ctx, all);
+
+  const mk = matchupKey(a, b);
+  const mc = state.matchup.get(mk) ?? 0;
+  if (mc >= 1) cost += w.matchup * (mc + 1);
+
+  const fk = fourKeySorted(all);
+  const fc = state.four.get(fk) ?? 0;
+  if (fc >= 1) cost += w.four * (fc + 1);
+  if (state.prevFours.has(fk)) cost += w.adjFour;
+
+  for (const team of [a, b]) {
+    const [p0, p1] = team;
+    const pk = pairIdx(p0, p1, N);
+    const pc = state.partner.get(pk) ?? 0;
+    if (pc >= 1) cost += w.partner * (pc * pc + pc);
+    if (state.prevPartners.has(pk)) cost += w.adjPartner;
+
+    if (ctx.wantMixed && isSameSexViolation(ctx.genders[p0], ctx.genders[p1])) {
+      const v0 = state.mixViol[p0];
+      const v1 = state.mixViol[p1];
+      cost += w.mixed + w.mixShare * (tri(v0) + tri(v1));
+    }
+
+    if (ctx.partnerLock[p0] !== -1 && ctx.partnerLock[p0] !== p1) {
+      cost += LOCKED_PAIR_PENALTY;
+    }
+    if (ctx.partnerLock[p1] !== -1 && ctx.partnerLock[p1] !== p0) {
+      cost += LOCKED_PAIR_PENALTY;
+    }
+  }
+
+  for (const p0 of a) {
+    for (const p1 of b) {
+      const ok = pairIdx(p0, p1, N);
+      const oc = state.opponent.get(ok) ?? 0;
+      if (oc >= 1) cost += oc >= 3 ? w.opponent * oc * oc * 12 : w.opponent * (oc * oc + oc);
+      if (state.prevOpps.has(ok)) cost += w.adjOpponent;
+    }
+  }
+
+  return cost;
+}
+
+/** 给定 4 名球员，枚举全部 3 种 2v2 拆队，返回最小代价的对阵 */
+function bestDoublesSplit(
+  ctx: Context,
+  state: RunningState,
+  w: Weights,
+  four: [number, number, number, number],
+  rng: () => number,
+): { match: InternalMatch; cost: number } {
+  const [p0, p1, p2, p3] = four;
+  const splits: [number[], number[]][] = [
+    [
+      [p0, p1],
+      [p2, p3],
+    ],
+    [
+      [p0, p2],
+      [p1, p3],
+    ],
+    [
+      [p0, p3],
+      [p1, p2],
+    ],
+  ];
+  let bestCost = Infinity;
+  let bestSplit = splits[0];
+  for (const [ta, tb] of splits) {
+    const c = scoreCourtMatch(ctx, state, w, ta, tb) + rng() * 1e-4;
+    if (c < bestCost) {
+      bestCost = c;
+      bestSplit = [ta, tb];
+    }
+  }
+  return {
+    match: { teamA: bestSplit[0], teamB: bestSplit[1] },
+    cost: bestCost,
+  };
+}
+
+// ============ 分片成场 & 单轮局部搜索 ============
+function initCourtsForRound(
+  ctx: Context,
+  active: number[],
+  state: RunningState,
+  w: Weights,
+  rng: () => number,
+): number[][] {
+  const { activeCourts, perCourt } = ctx;
+  if (activeCourts === 0) return [];
+
+  let ordered: number[];
+
+  if (ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO && ctx.hasStandings) {
+    // 墨式有积分时：严格按 rating (standings) 降序分场；同分仅微扰
+    ordered = [...active].sort((a, b) => {
+      const diff = ctx.rating[b] - ctx.rating[a];
+      if (Math.abs(diff) > 1e-6) return diff;
+      return rng() - 0.5;
+    });
+
+    // 若开启混双且活跃场地 > 1：每片场地优先从最靠前的候选里凑齐「2 男 2 女（或 UNKNOWN 补齐）」(C6)
+    if (ctx.wantMixed && ctx.teamSize === 2 && activeCourts > 1) {
+      const remaining = [...ordered];
+      const courts: number[][] = [];
+      for (let c = 0; c < activeCourts; c++) {
+        const picked: number[] = [];
+        const pickOne = (pred: (p: number) => boolean): boolean => {
+          const idx = remaining.findIndex(pred);
+          if (idx < 0) return false;
+          picked.push(remaining.splice(idx, 1)[0]);
+          return true;
+        };
+        // 按积分顺序优先凑男女各两人（可用 UNKNOWN 兜底）
+        for (let t = 0; t < 2; t++) {
+          if (!pickOne((p) => isMale(ctx.genders[p]))) {
+            pickOne((p) => ctx.genders[p] === Gender.UNKNOWN);
+          }
+        }
+        for (let t = 0; t < 2; t++) {
+          if (!pickOne((p) => isFemale(ctx.genders[p]))) {
+            pickOne((p) => ctx.genders[p] === Gender.UNKNOWN);
+          }
+        }
+        while (picked.length < perCourt && remaining.length > 0) {
+          picked.push(remaining.shift()!);
+        }
+        courts.push(picked);
+      }
+      return courts;
+    }
+  } else if (ctx.mode === GroupMode.BALANCED && ctx.balanceStyle === 'TIERED' && activeCourts > 1 && state.played[active[0]] === 0) {
+    // 平衡 TIERED 首轮按水平权重降序（同权重内随机打散），后续轮次靠 spread + 轮换兼顾同层与不重复
+    ordered = [...active].sort((a, b) => {
+      const diff = ctx.weights[b] - ctx.weights[a];
+      if (Math.abs(diff) > 1e-6) return diff;
+      return rng() - 0.5;
+    });
+    if (ctx.wantMixed && ctx.teamSize === 2) {
+      // 混双 TIERED 首轮：每片场地取同分段高水平 2 男 + 2 女（C8）
+      const males = ordered.filter((p) => isMale(ctx.genders[p]));
+      const females = ordered.filter((p) => isFemale(ctx.genders[p]));
+      const others = ordered.filter((p) => ctx.genders[p] === Gender.UNKNOWN);
+      const courts: number[][] = [];
+      for (let c = 0; c < activeCourts; c++) {
+        const chunk: number[] = [];
+        for (let k = 0; k < 2; k++) {
+          if (males.length > 0) chunk.push(males.shift()!);
+          else if (others.length > 0) chunk.push(others.shift()!);
+        }
+        for (let k = 0; k < 2; k++) {
+          if (females.length > 0) chunk.push(females.shift()!);
+          else if (others.length > 0) chunk.push(others.shift()!);
+        }
+        while (chunk.length < perCourt) {
+          const rest = males.shift() ?? females.shift() ?? others.shift();
+          if (rest == null) break;
+          chunk.push(rest);
+        }
+        courts.push(chunk);
+      }
+      return courts;
+    }
+  } else {
+    // 美式 / 无积分墨式 / BALANCED 后续轮次与 MIXED_ALL：打散后由跨场局部搜索综合权衡去重、实力差与层级跨度
+    ordered = shuffle(active, rng);
+    if (ctx.mode === GroupMode.BALANCED && ctx.teamSize === 1 && state.played[active[0]] === 0) {
+      ordered.sort((a, b) => ctx.weights[b] - ctx.weights[a] || rng() - 0.5);
+    }
+  }
+
+  // 把固搭放进同一片场地（仅当不是严格按 standings 锁场的墨式时）
+  if (ctx.teamSize === 2 && !(ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO && ctx.hasStandings)) {
+    const pos = new Map<number, number>();
+    ordered.forEach((p, idx) => pos.set(p, idx));
+    for (let i = 0; i < ordered.length; i++) {
+      const p = ordered[i];
+      const mate = ctx.partnerLock[p];
+      if (mate !== -1 && mate > p && pos.has(mate)) {
+        const courtStart = Math.floor(i / perCourt) * perCourt;
+        const mateIdx = pos.get(mate)!;
+        if (Math.floor(mateIdx / perCourt) !== Math.floor(i / perCourt)) {
+          const swapTarget = courtStart + ((i % perCourt) === perCourt - 1 ? perCourt - 2 : perCourt - 1);
+          if (swapTarget !== i && swapTarget < ordered.length) {
+            const displaced = ordered[swapTarget];
+            ordered[swapTarget] = mate;
+            ordered[mateIdx] = displaced;
+            pos.set(mate, swapTarget);
+            pos.set(displaced, mateIdx);
+          }
+        }
+      }
+    }
+  }
+
+  const courts: number[][] = [];
+  for (let c = 0; c < activeCourts; c++) {
+    courts.push(ordered.slice(c * perCourt, (c + 1) * perCourt));
+  }
+  // 把美式/混合模式的单人拆分和最优拆队交给局部搜索完成
+  void state;
+  void w;
+  return courts;
+}
+
+function buildCourtMatch(
+  ctx: Context,
+  state: RunningState,
+  w: Weights,
+  chunk: number[],
+  rng: () => number,
+): { match: InternalMatch; cost: number } {
+  if (ctx.teamSize === 1) {
+    const m = { teamA: [chunk[0]], teamB: [chunk[1]] };
+    return { match: m, cost: scoreCourtMatch(ctx, state, w, m.teamA, m.teamB) };
+  }
+  return bestDoublesSplit(ctx, state, w, chunk as [number, number, number, number], rng);
+}
+
+function planSingleRound(
+  ctx: Context,
+  state: RunningState,
+  w: Weights,
+  rng: () => number,
+): InternalRound {
+  const { active, byes } = chooseRoundByes(ctx, state, w, rng);
+  const { activeCourts, perCourt } = ctx;
+  if (activeCourts === 0) {
+    return { matches: [], byes };
+  }
+
+  const mexicanoLocked = ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO && ctx.hasStandings;
+  // 规模大时控制每轮起点数量以保速度（80-100人20场30轮需在百毫秒级完成）
+  const starts = activeCourts * perCourt > 32 ? 1 : ctx.mode === GroupMode.ROTATION ? 3 : 2;
+
+  let bestChunks = initCourtsForRound(ctx, active, state, w, rng);
+  let bestBuilt = bestChunks.map((ch) => buildCourtMatch(ctx, state, w, ch, rng));
+  let bestTotal = bestBuilt.reduce((s, x) => s + x.cost, 0);
+
+  for (let s = 0; s < starts; s++) {
+    const chunks = s === 0 ? bestChunks : initCourtsForRound(ctx, active, state, w, rng);
+    const built = chunks.map((ch) => buildCourtMatch(ctx, state, w, ch, rng));
+
+    // 多场且非墨式积分锁场时，执行跨场 2-swap 局部搜索（降低混双违例、重复搭档/对手、同4人、实力差、层级跨度）
+    if (activeCourts > 1 && !mexicanoLocked) {
+      const maxSwaps = Math.min(200, activeCourts * activeCourts * 6);
+      let swapIter = 0;
+      let improved = true;
+      while (improved && swapIter < maxSwaps) {
+        improved = false;
+        for (let c1 = 0; c1 < activeCourts && swapIter < maxSwaps; c1++) {
+          for (let c2 = c1 + 1; c2 < activeCourts && swapIter < maxSwaps; c2++) {
+            for (let i = 0; i < perCourt && swapIter < maxSwaps; i++) {
+              for (let j = 0; j < perCourt && swapIter < maxSwaps; j++) {
+                swapIter++;
+                const p1 = chunks[c1][i];
+                const p2 = chunks[c2][j];
+                const curCost = built[c1].cost + built[c2].cost;
+
+                chunks[c1][i] = p2;
+                chunks[c2][j] = p1;
+                const nb1 = buildCourtMatch(ctx, state, w, chunks[c1], rng);
+                const nb2 = buildCourtMatch(ctx, state, w, chunks[c2], rng);
+
+                if (nb1.cost + nb2.cost + 1e-6 < curCost) {
+                  built[c1] = nb1;
+                  built[c2] = nb2;
+                  improved = true;
+                } else {
+                  chunks[c1][i] = p1;
+                  chunks[c2][j] = p2;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const total = built.reduce((sum, x) => sum + x.cost, 0);
+    if (total + 1e-6 < bestTotal) {
+      bestTotal = total;
+      bestChunks = chunks;
+      bestBuilt = built;
+    }
+  }
+
+  return {
+    matches: bestBuilt.map((b) => b.match),
+    byes,
+  };
+}
+
+function advanceStateWithRound(ctx: Context, state: RunningState, round: InternalRound): void {
+  const N = ctx.N;
+  const activeSet = new Set<number>();
+  const curPartners = new Set<number>();
+  const curOpps = new Set<number>();
+  const curFours = new Set<string>();
+
+  for (const m of round.matches) {
+    const a = m.teamA;
+    const b = m.teamB;
+    for (const p of a) activeSet.add(p);
+    for (const p of b) activeSet.add(p);
+
+    const mk = matchupKey(a, b);
+    state.matchup.set(mk, (state.matchup.get(mk) ?? 0) + 1);
+
+    if (ctx.teamSize === 2) {
+      for (const team of [a, b]) {
+        const pk = pairIdx(team[0], team[1], N);
+        state.partner.set(pk, (state.partner.get(pk) ?? 0) + 1);
+        curPartners.add(pk);
+        if (ctx.wantMixed && isSameSexViolation(ctx.genders[team[0]], ctx.genders[team[1]])) {
+          state.mixViol[team[0]]++;
+          state.mixViol[team[1]]++;
+        }
+      }
+      const fk = fourKeySorted([...a, ...b]);
+      state.four.set(fk, (state.four.get(fk) ?? 0) + 1);
+      curFours.add(fk);
+    }
+
+    for (const p0 of a) {
+      for (const p1 of b) {
+        const ok = pairIdx(p0, p1, N);
+        state.opponent.set(ok, (state.opponent.get(ok) ?? 0) + 1);
+        curOpps.add(ok);
+      }
+    }
+  }
+
+  const byeSet = new Set(round.byes);
+  for (let p = 0; p < N; p++) {
+    if (activeSet.has(p)) {
+      state.played[p]++;
+      state.streak[p]++;
+      state.lastBye[p] = 0;
+    } else {
+      state.streak[p] = 0;
+      if (byeSet.has(p)) {
+        state.byes[p]++;
+        state.lastBye[p] = 1;
+      }
+    }
+  }
+  state.prevPartners = curPartners;
+  state.prevOpps = curOpps;
+  state.prevFours = curFours;
+}
+
+// ============ 轮空与轮次后优化 ============
+/** 利用 PrefixFair 交换轮空轮次，消除连续轮空与超长连打 (C4) */
+function optimizeByes(ctx: Context, rounds: InternalRound[]): void {
+  const { N, R, byeCount } = ctx;
+  if (byeCount === 0 || R <= 1 || ctx.hasExternalHistory || ctx.wantMixed) return;
+  if (ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO && ctx.hasStandings) return;
+
+  const isRest = (p: number, r: number) => rounds[r].byes.includes(p);
+  const pf = new PrefixFair(N, R, byeCount, isRest);
+  const budget = Math.min(400, N * R * 4);
+  let steps = 0;
+
+  const isStreakOk = (p: number): number => {
+    let cur = 0;
+    let pen = 0;
+    let prevB = false;
+    for (let r = 0; r < R; r++) {
+      if (rounds[r].byes.includes(p)) {
+        if (prevB) pen += 1000;
+        prevB = true;
+        cur = 0;
+      } else {
+        prevB = false;
+        cur++;
+        if (cur > ctx.lbStreak + 1) pen += 500;
+      }
+    }
+    return pen;
+  };
+
+  for (let r1 = 0; r1 < R && steps < budget; r1++) {
+    for (let r2 = r1 + 1; r2 < R && steps < budget; r2++) {
+      for (let bi = 0; bi < rounds[r1].byes.length && steps < budget; bi++) {
+        const p = rounds[r1].byes[bi];
+        if (rounds[r2].byes.includes(p)) continue;
+        for (let bj = 0; bj < rounds[r2].byes.length && steps < budget; bj++) {
+          steps++;
+          const q = rounds[r2].byes[bj];
+          if (rounds[r1].byes.includes(q)) continue;
+          if (!pf.swapOk(p, q, r1, r2)) continue;
+
+          const beforePen = isStreakOk(p) + isStreakOk(q);
+          // 试换：r1 中 p 上场 q 歇，r2 中 q 上场 p 歇
+          const replacePlayer = (round: InternalRound, outP: number, inP: number) => {
+            for (const m of round.matches) {
+              for (let k = 0; k < m.teamA.length; k++) if (m.teamA[k] === outP) m.teamA[k] = inP;
+              for (let k = 0; k < m.teamB.length; k++) if (m.teamB[k] === outP) m.teamB[k] = inP;
+            }
+          };
+          rounds[r1].byes[bi] = q;
+          rounds[r2].byes[bj] = p;
+          replacePlayer(rounds[r1], q, p);
+          replacePlayer(rounds[r2], p, q);
+
+          const afterPen = isStreakOk(p) + isStreakOk(q);
+          if (afterPen < beforePen) {
+            pf.applySwap(p, q, r1, r2);
+          } else {
+            // 回滚
+            rounds[r1].byes[bi] = p;
+            rounds[r2].byes[bj] = q;
+            replacePlayer(rounds[r1], p, q);
+            replacePlayer(rounds[r2], q, p);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** 整份赛程轻量退火微调：同轮内对阵换位消除重复/降低实力差 */
+function polishSchedule(ctx: Context, rounds: InternalRound[], w: Weights, rng: () => number): void {
+  const { R, activeCourts, teamSize } = ctx;
+  if (R === 0 || activeCourts === 0) return;
+  const maxWork = R * activeCourts * ctx.perCourt;
+  if (maxWork > 300) return; // 超大局直接跳过退火，保证秒级以内完成
+
+  let curEval = evaluateRounds(ctx, rounds, w);
+  const iters = Math.min(350, R * activeCourts * 36);
+  const mexicanoLocked = ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO && ctx.hasStandings;
+
+  for (let step = 0; step < iters; step++) {
+    const r = Math.floor(rng() * R);
+    const round = rounds[r];
+    if (round.matches.length === 0) continue;
+
+    if (teamSize === 2 && (activeCourts === 1 || rng() < 0.55)) {
+      // 同场内部改拆队（3 种里换另一种）
+      const c = Math.floor(rng() * round.matches.length);
+      const m = round.matches[c];
+      const origA = [...m.teamA];
+      const origB = [...m.teamB];
+      const [p0, p1] = origA;
+      const [p2, p3] = origB;
+      if (rng() < 0.5) {
+        m.teamA = [p0, p2];
+        m.teamB = [p1, p3];
+      } else {
+        m.teamA = [p0, p3];
+        m.teamB = [p1, p2];
+      }
+      const nextEval = evaluateRounds(ctx, rounds, w);
+      if (nextEval.unscaledCost < curEval.unscaledCost && nextEval.lockedPairBreaks <= curEval.lockedPairBreaks) {
+        curEval = nextEval;
+      } else {
+        m.teamA = origA;
+        m.teamB = origB;
+      }
+    } else if (!mexicanoLocked && round.matches.length > 1) {
+      // 同轮跨场互换两人后，对两片双打场地重算最优拆队
+      const c1 = Math.floor(rng() * round.matches.length);
+      let c2 = Math.floor(rng() * (round.matches.length - 1));
+      if (c2 >= c1) c2++;
+      const m1 = round.matches[c1];
+      const m2 = round.matches[c2];
+      const orig1A = [...m1.teamA];
+      const orig1B = [...m1.teamB];
+      const orig2A = [...m2.teamA];
+      const orig2B = [...m2.teamB];
+
+      const side1 = rng() < 0.5 ? m1.teamA : m1.teamB;
+      const side2 = rng() < 0.5 ? m2.teamA : m2.teamB;
+      const i1 = Math.floor(rng() * side1.length);
+      const i2 = Math.floor(rng() * side2.length);
+      const tmp = side1[i1];
+      side1[i1] = side2[i2];
+      side2[i2] = tmp;
+
+      if (teamSize === 2) {
+        const four1 = [...m1.teamA, ...m1.teamB];
+        const four2 = [...m2.teamA, ...m2.teamB];
+        const dummyState = createInitialState(ctx);
+        const s1 = bestDoublesSplit(ctx, dummyState, w, four1 as [number, number, number, number], rng).match;
+        const s2 = bestDoublesSplit(ctx, dummyState, w, four2 as [number, number, number, number], rng).match;
+        m1.teamA = s1.teamA;
+        m1.teamB = s1.teamB;
+        m2.teamA = s2.teamA;
+        m2.teamB = s2.teamB;
+      }
+
+      const nextEval = evaluateRounds(ctx, rounds, w);
+      if (nextEval.unscaledCost < curEval.unscaledCost && nextEval.lockedPairBreaks <= curEval.lockedPairBreaks) {
+        curEval = nextEval;
+      } else {
+        m1.teamA = orig1A;
+        m1.teamB = orig1B;
+        m2.teamA = orig2A;
+        m2.teamB = orig2B;
+      }
+    }
+  }
+}
+
+/** 轮次排序：保持有轮空时连打不恶化（无轮空时减少相邻两轮搭档/对手/同场重合） */
+function orderRounds(ctx: Context, rounds: InternalRound[], w: Weights): void {
+  const R = rounds.length;
+  if (R <= 2 || ctx.byeCount > 0 || (ctx.mode === GroupMode.ROTATION && ctx.rotation === RotationKind.MEXICANO && ctx.hasStandings)) {
+    return;
+  }
+  let curEval = evaluateRounds(ctx, rounds, w);
+  let improved = true;
+  let guard = 0;
+  while (improved && guard < 40) {
+    improved = false;
+    guard++;
+    for (let i = 0; i < R - 1; i++) {
+      for (let j = i + 1; j < R; j++) {
+        const tmp = rounds[i];
+        rounds[i] = rounds[j];
+        rounds[j] = tmp;
+        const nextEval = evaluateRounds(ctx, rounds, w);
+        if (nextEval.unscaledCost + 1e-6 < curEval.unscaledCost) {
+          curEval = nextEval;
+          improved = true;
+        } else {
+          rounds[j] = rounds[i];
+          rounds[i] = tmp;
+        }
+      }
+    }
+  }
+}
+
+// ============ 多起点配置文件 ============
 interface WeightScale {
   gap?: number;
   spread?: number;
   streak?: number;
 }
 const RESTART_PROFILES: WeightScale[] = [
-  {}, // 默认
-  {}, // 默认（不同轮空计划）
-  { gap: 0.5, spread: 0, streak: 0.3 }, // 多样性优先：实力差、连打软代价让位于不重复
-  { streak: 0 }, // 体力软代价放轻（只保留超下界 +1 的硬罚与连续轮空），小规模局才跑
+  {},
+  {},
+  { gap: 0.6, spread: 0.4, streak: 0.4 },
+  { gap: 1.5, spread: 1.5 },
 ];
 
-function scaleWeights(w: Weights, f?: WeightScale): Weights {
-  if (!f) return w;
+function applyProfile(base: Weights, scale: WeightScale): Weights {
   return {
-    ...w,
-    gap: w.gap * (f.gap ?? 1),
-    gapQuad: w.gapQuad * (f.gap ?? 1),
-    spread: w.spread * (f.spread ?? 1),
-    streak: w.streak * (f.streak ?? 1),
-    streakSecond: w.streakSecond * (f.streak ?? 1),
-    // streakOver 始终保留：超过理论下界 +1 的连打是体力红线
+    ...base,
+    gap: base.gap * (scale.gap ?? 1),
+    gapQuad: base.gapQuad * (scale.gap ?? 1),
+    spread: base.spread * (scale.spread ?? 1),
+    streak: base.streak * (scale.streak ?? 1),
   };
 }
 
-/**
- * 成品赛程质量（越小越好），用于多起点择优。口径与产品验收标准一致、按优先级分档：
- *  体力与公平（连打超过理论下界 +1、可避免的连续轮空）≫ 完全相同的对阵 ≈ 搭档超过下界 ≈ 混双违例
- *  ≈ 平衡模式单场实力差 ≥ 5 ≫ 对手超过下界 +1 ≈ 单场差 4 ≈ 平均差超 1 ≫ 重复总量与实力差总量（细分平手）；
- *  美式只对单场差 ≥ 6 的一边倒对局加价。
- * 下界：连打 ceil(N/轮空数)−1；某人搭档次数 ceil(出场/可搭档人数)；对手次数 ceil(对手位/(N−1))。
- */
-function scheduleQuality(
-  players: EnginePlayer[],
-  settings: EngineSettings,
-  rounds: EngineRound[],
-  teamSize: number,
-  byeCount: number,
-  off: ReadonlySet<QualityTerm> = NO_TERMS_OFF,
-): number {
-  const useFatigue = !off.has('fatigue');
-  const useRepeat = !off.has('repeat');
-  const useGap = !off.has('gap');
-  const N = players.length;
-  const R = rounds.length;
-  if (!R || rounds[0].matches.length === 0) return 0;
-  const gender = new Map(players.map((p) => [p.id, p.gender]));
-  const weight = new Map(players.map((p) => [p.id, p.weight]));
-  const wantMixed = teamSize === 2 && !!settings.mixedDoubles;
-  const balanceMode = !(settings.mode === GroupMode.ROTATION && settings.rotation === RotationKind.AMERICANO);
-  let q = 0;
-
-  // 体力：连打与连续轮空
-  const lb = byeCount === 0 ? R : Math.min(R, Math.ceil(N / byeCount) - 1);
-  const avoidConsec = byeCount > 0 && byeCount * 2 < N;
-  const apps = new Map<number, number>(players.map((p) => [p.id, 0]));
-  for (const p of players) {
-    let s = 0;
-    for (let r = 0; r < R; r++) {
-      if (rounds[r].byes.includes(p.id)) {
-        if (avoidConsec && r > 0 && rounds[r - 1].byes.includes(p.id)) q += 3000;
-        s = 0;
-      } else {
-        s++;
-        apps.set(p.id, apps.get(p.id)! + 1);
-        if (useFatigue && byeCount > 0 && s > lb + 1) q += 5000;
-      }
-    }
-  }
-
-  // 重复与混双、实力差
-  const partner = new Map<number, number>();
-  const opponent = new Map<number, number>();
-  const matchup = new Map<string, number>();
-  const pk = (a: number, b: number) => (a < b ? a * PAIR_BASE + b : b * PAIR_BASE + a);
-  let gapSum = 0;
-  let gapOver = 0;
-  let matches = 0;
-  let violations = 0;
-  for (const r of rounds)
-    for (const m of r.matches) {
-      matches++;
-      const A = m.teamA.ids;
-      const B = m.teamB.ids;
-      if (teamSize === 2) {
-        bump(partner, pk(A[0], A[1]));
-        bump(partner, pk(B[0], B[1]));
-        if (wantMixed) {
-          if (sameKnownGender(A[0], A[1], gender)) violations++;
-          if (sameKnownGender(B[0], B[1], gender)) violations++;
-        }
-      }
-      for (const a of A) for (const b of B) bump(opponent, pk(a, b));
-      const ka = [...A].sort((x, y) => x - y).join(',');
-      const kb = [...B].sort((x, y) => x - y).join(',');
-      bump(matchup, ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`);
-      const sa = A.reduce((t, id) => t + weight.get(id)!, 0);
-      const sb = B.reduce((t, id) => t + weight.get(id)!, 0);
-      const g = Math.abs(sa - sb);
-      gapSum += g;
-      if (g > 3) gapOver += (g - 3) * (g - 3); // 差 4 → 1、差 5 → 4、差 6 → 9
-    }
-  if (useRepeat) for (const v of matchup.values()) if (v > 1) q += 2000 * (v - 1);
-  q += 1500 * violations;
-  if (wantMixed && violations > 0) {
-    // 违例在同性别球友之间均摊：同一性别里被分进同性队的次数差超过 1 的部分加价
-    const vc = new Map<number, number>(players.map((p) => [p.id, 0]));
-    for (const r of rounds)
-      for (const m of r.matches)
-        for (const T of [m.teamA.ids, m.teamB.ids])
-          if (T.length === 2 && sameKnownGender(T[0], T[1], gender)) T.forEach((id) => vc.set(id, vc.get(id)! + 1));
-    for (const g of [Gender.MALE, Gender.FEMALE]) {
-      const xs = players.filter((p) => p.gender === g).map((p) => vc.get(p.id)!);
-      if (xs.length > 1) q += 300 * Math.max(0, Math.max(...xs) - Math.min(...xs) - 1);
-    }
-  }
-
-  // 相邻两轮碰同一对手/搭档（刚打完又碰上）
-  for (let r = 1; useRepeat && r < R; r++) {
-    const prevOpp = new Set<number>();
-    const prevPtn = new Set<number>();
-    for (const m of rounds[r - 1].matches) {
-      for (const a of m.teamA.ids) for (const b of m.teamB.ids) prevOpp.add(pk(a, b));
-      for (const T of [m.teamA.ids, m.teamB.ids]) if (T.length === 2) prevPtn.add(pk(T[0], T[1]));
-    }
-    for (const m of rounds[r].matches) {
-      for (const a of m.teamA.ids) for (const b of m.teamB.ids) if (prevOpp.has(pk(a, b))) q += 40;
-      for (const T of [m.teamA.ids, m.teamB.ids]) if (T.length === 2 && prevPtn.has(pk(T[0], T[1]))) q += 150;
-    }
-  }
-
-  const males = players.filter((p) => isMale(p.gender)).length;
-  const females = players.filter((p) => isFemale(p.gender)).length;
-  const eligible = (id: number) => {
-    const g = gender.get(id);
-    if (!wantMixed || (!isMale(g) && !isFemale(g))) return N - 1;
-    return isMale(g) ? N - males : N - females;
-  };
-  const partnerMax = new Map<number, number>();
-  const oppMax = new Map<number, number>();
-  for (const [k, v] of partner) {
-    const a = Math.floor(k / PAIR_BASE);
-    const b = k % PAIR_BASE;
-    for (const x of [a, b]) partnerMax.set(x, Math.max(partnerMax.get(x) ?? 0, v));
-    if (useRepeat && v > 1) q += 30 * (v - 1);
-  }
-  for (const [k, v] of opponent) {
-    const a = Math.floor(k / PAIR_BASE);
-    const b = k % PAIR_BASE;
-    for (const x of [a, b]) oppMax.set(x, Math.max(oppMax.get(x) ?? 0, v));
-    if (useRepeat && v > 1) q += 8 * (v - 1);
-  }
-  for (const p of players) {
-    const app = apps.get(p.id)!;
-    if (!app || !useRepeat) continue;
-    if (teamSize === 2) {
-      const plb = Math.ceil(app / Math.max(1, eligible(p.id)));
-      q += 1500 * Math.max(0, (partnerMax.get(p.id) ?? 0) - plb);
-    }
-    const olb = Math.ceil((app * teamSize) / Math.max(1, N - 1));
-    q += 600 * Math.max(0, (oppMax.get(p.id) ?? 0) - olb - 1);
-  }
-
-  if (!useGap) {
-    // 评测对照：不看实力差
-  } else if (balanceMode) {
-    const avg = gapSum / matches;
-    q += 800 * Math.max(0, avg - 1) + 700 * gapOver + 4 * gapSum;
-  } else {
-    // 美式不追求势均力敌，但单场差 ≥ 6（如 L6+L5 打 L2+L1）是一边倒，按平方加价
-    let blowout = 0;
-    for (const r of rounds)
-      for (const m of r.matches) if (m.strengthGap >= 6) blowout += (m.strengthGap - 5) * (m.strengthGap - 5);
-    q += 400 * blowout + 1 * gapSum;
-  }
-  return q;
-}
-
-// ============ 跨轮状态 ============
-interface State {
-  appearances: Map<number, number>;
-  byeTally: Map<number, number>;
-  streak: Map<number, number>; // 当前连续上场轮数
-  partnerCount: Map<number, number>;
-  opponentCount: Map<number, number>;
-  matchupCount: Map<number, number>;
-  fourCount: Map<number, number>;
-  /** 每人被分进同性队（混双违例）的次数 */
-  violCount: Map<number, number>;
-  gender: Map<number, Gender>;
-  /** 对阵键进制 = 参赛人数 */
-  K: number;
-}
-
-function newState(players: EnginePlayer[]): State {
-  return {
-    appearances: new Map(players.map((p) => [p.id, 0])),
-    byeTally: new Map(players.map((p) => [p.id, 0])),
-    streak: new Map(players.map((p) => [p.id, 0])),
-    partnerCount: new Map(),
-    opponentCount: new Map(),
-    matchupCount: new Map(),
-    fourCount: new Map(),
-    violCount: new Map(),
-    gender: new Map(players.map((p) => [p.id, p.gender])),
-    K: Math.max(2, players.length),
-  };
-}
-
-const bump = <K>(m: Map<K, number>, k: K) => m.set(k, (m.get(k) ?? 0) + 1);
-
-/**
- * 对阵键（数值）：内部 id 是 0..N−1 的下标，按 K 进制编码。
- * matchup = 两队各自排序后的「队伍键」再排序拼接；four = 同场全部人排序拼接。K ≤ 9490 时不超出安全整数。
- */
-function matchupKeys(A: number[], B: number[], K: number): { matchup: number; four: number } {
-  const team = (T: number[]) => (T.length === 1 ? T[0] : T[0] < T[1] ? T[0] * K + T[1] : T[1] * K + T[0]);
-  const ta = team(A);
-  const tb = team(B);
-  const base = A.length === 1 ? K : K * K;
-  const all = [...A, ...B].sort((x, y) => x - y);
-  let four = 0;
-  for (const x of all) four = four * K + x;
-  return { matchup: ta < tb ? ta * base + tb : tb * base + ta, four };
-}
-
-// 每轮排布完成后记账（也是单轮代价函数的数据来源）
-function record(st: State, matches: EngineMatch[], byes: number[]) {
-  for (const id of byes) {
-    bump(st.byeTally, id);
-    st.streak.set(id, 0);
-  }
-  for (const m of matches) {
-    for (const T of [m.teamA.ids, m.teamB.ids]) {
-      for (const id of T) {
-        bump(st.appearances, id);
-        bump(st.streak, id);
-      }
-      for (let i = 0; i < T.length; i++) for (let j = i + 1; j < T.length; j++) bump(st.partnerCount, pairKey(T[i], T[j]));
-      if (T.length === 2 && sameKnownGender(T[0], T[1], st.gender)) {
-        bump(st.violCount, T[0]);
-        bump(st.violCount, T[1]);
-      }
-    }
-    for (const a of m.teamA.ids) for (const b of m.teamB.ids) bump(st.opponentCount, pairKey(a, b));
-    const k = matchupKeys(m.teamA.ids, m.teamB.ids, st.K);
-    bump(st.matchupCount, k.matchup);
-    bump(st.fourCount, k.four);
-  }
-}
-
-// ============ 主入口 ============
-const SCHEDULE_RESTARTS = 3; // 中等规模的整份赛程起点数（小规模跑满 RESTART_PROFILES，大规模收缩到 2/1）
-const ROUND_RESTARTS = 4; // 小规模（上场位 ≤ 16）时每轮局部搜索的起点数；≤ 32 时 2 个，更大 1 个
-// 模拟退火预算：迭代数 = (上场位 + 轮空位) × 轮数 × 系数，夹在上下限之间
-const ANNEAL_ITERS_PER_SLOT = 60;
-const ANNEAL_MIN_ITERS = 3000;
-const ANNEAL_MAX_ITERS = 40000;
-const ANNEAL_T0 = 40; // 初温 ≈ 一次重复搭档代价的 2/3
-const ANNEAL_T1 = 0.5;
-const ANNEAL_JOINT_SHARE = 0.3; // 有轮空时，三成动作用于「轮空时机互换」
-const BYE_ANNEAL_ITERS_PER_CELL = 40;
-const BYE_ANNEAL_MIN_ITERS = 2000;
-const BYE_ANNEAL_MAX_ITERS = 30000;
-const BYE_ANNEAL_T0 = 60;
-const BYE_ANNEAL_T1 = 0.5;
-const ORDER_ITERS_PER_PAIR = 60; // 轮次排序退火：迭代数 = 系数 × 轮数²，上限见下
-const ORDER_MAX_ITERS = 6000;
-const ORDER_WORK_BUDGET = 3_000_000; // 轮次排序：迭代数 × 单次评估量 的上限
-const ORDER_T0 = 30;
-const ORDER_T1 = 0.3;
-
-/**
- * 评测/调参用的内部选项（线上调用不传），用于对照实验证明目标之间的取舍：
- * weights 覆盖基础代价权重（在各起点的侧重乘数之前生效）；qualityOff 同时从择优函数里拿掉对应目标。
- */
-export interface EngineTuning {
-  weights?: Partial<Weights>;
-  qualityOff?: QualityTerm[];
-}
-
-export function generateSchedule(inputPlayers: EnginePlayer[], inputSettings: EngineSettings, tuning?: EngineTuning): EngineSchedule {
-  // 内部一律用 0..N−1 的下标当 id（计数表可用紧凑的数值键），输出前再映射回真实参赛者 id
-  const players: EnginePlayer[] = inputPlayers.map((p, i) => ({ id: i, weight: p.weight, gender: p.gender }));
-  let standings: Record<number, number> | undefined;
-  if (inputSettings.standings) {
-    const known = inputPlayers.map((p) => inputSettings.standings![p.id]).filter((v): v is number => v != null);
-    if (known.length) {
-      // 积分只覆盖部分人（新来的 Guest、刚归队的人）时，缺的人按已知积分的中位数补：
-      // 不能回退成水平权重（1–6），那和积分不是一个量纲，会被整体排到最后一片或第一片场地
-      const sorted = [...known].sort((a, b) => a - b);
-      const median = sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
-      standings = {};
-      inputPlayers.forEach((p, i) => (standings![i] = inputSettings.standings![p.id] ?? median));
-    }
-  }
-  const settings: EngineSettings = { ...inputSettings, standings };
-  const teamSize = teamSizeOf(settings.playType);
-  const perCourt = teamSize * 2;
-  const N = players.length;
-  const matchesPerRound = Math.min(settings.courtCount, Math.floor(N / perCourt));
-  const byeCount = N - matchesPerRound * perCourt;
-  const baseSeed = settings.seed ?? 42;
-  const qualityOff: ReadonlySet<QualityTerm> = new Set(tuning?.qualityOff ?? []);
-
-  // 搜索预算按规模收缩：逐轮贪心每轮要试「上场位×上场位」与「上场位×轮空位」两类交换，大局靠整体退火兜底
-  const P = matchesPerRound * perCourt;
-  const work = settings.rounds * P * (P + byeCount);
-  const scheduleRestarts = work <= 3000 ? RESTART_PROFILES.length : work <= 8000 ? SCHEDULE_RESTARTS : work <= 40000 ? 2 : 1;
-  let best: { rounds: EngineRound[]; cost: number; quality: number } | null = null;
-  for (let k = 0; k < scheduleRestarts; k++) {
-    const rng = mulberry32(baseSeed + k * 7919);
-    // 起点 0：逐轮贪心轮空 + 默认侧重；起点 1：轮空计划退火 + 默认侧重；起点 2：+ 多样性优先侧重；起点 3：+ 体力软代价放轻。
-    // 各起点代价口径不同，最后统一用 scheduleQuality（与验收口径一致的质量函数）择优
-    const profile = RESTART_PROFILES[k % RESTART_PROFILES.length];
-    const built = buildSchedule(players, settings, teamSize, matchesPerRound, byeCount, rng, k > 0 || scheduleRestarts === 1, tuning, profile);
-    const quality = scheduleQuality(players, settings, built.rounds, teamSize, byeCount, qualityOff);
-    if (!best || quality < best.quality - 1e-9 || (Math.abs(quality - best.quality) <= 1e-9 && built.cost < best.cost)) {
-      best = { ...built, quality };
-    }
-  }
-  const internal = best!.rounds;
-  const metrics = computeMetrics(players, settings, internal, byeCount, teamSize);
-  const realId = (i: number) => inputPlayers[i].id;
-  const rounds: EngineRound[] = internal.map((r) => ({
-    index: r.index,
-    byes: r.byes.map(realId),
-    matches: r.matches.map((m) => ({
-      courtNo: m.courtNo,
-      teamA: { ids: m.teamA.ids.map(realId), strength: m.teamA.strength },
-      teamB: { ids: m.teamB.ids.map(realId), strength: m.teamB.strength },
-      strengthGap: m.strengthGap,
-    })),
-  }));
-  return { rounds, metrics };
-}
-
-interface Ctx {
-  players: EnginePlayer[];
-  teamSize: number;
-  perCourt: number;
-  matchesPerRound: number;
-  byeCount: number;
-  totalRounds: number;
-  genderOf: Map<number, Gender>;
-  weightOf: Map<number, number>;
-  wantMixed: boolean;
-  isMexicano: boolean;
-  lockCourts: boolean;
-  w: Weights;
-  settings: EngineSettings;
-  /** 混双且男女人数不等时：人多的性别（其余情况 null）。其轮空额度按轮均摊，见 planRound */
-  dominant: Gender | null;
-}
-
-function buildSchedule(
-  players: EnginePlayer[],
-  settings: EngineSettings,
-  teamSize: number,
-  matchesPerRound: number,
-  byeCount: number,
-  rng: () => number,
-  planByes: boolean,
+// ============ 主入口：支持全量与增量接续 ============
+export function generateNextRounds(
+  inputPlayers: EnginePlayer[],
+  inputSettings: EngineSettings,
+  history?: ScheduleHistory,
+  startRoundIndex = 1,
   tuning?: EngineTuning,
-  profile?: WeightScale,
-): { rounds: EngineRound[]; cost: number } {
-  const isRotation = settings.mode === GroupMode.ROTATION;
-  const isAmericano = isRotation && settings.rotation === RotationKind.AMERICANO;
-  const isMexicano = isRotation && settings.rotation === RotationKind.MEXICANO;
-  const wantMixed = teamSize === 2 && !!settings.mixedDoubles;
-  const ctx: Ctx = {
-    players,
-    teamSize,
-    perCourt: teamSize * 2,
-    matchesPerRound,
-    byeCount,
-    totalRounds: settings.rounds,
-    genderOf: new Map(players.map((p) => [p.id, p.gender])),
-    weightOf: new Map(players.map((p) => [p.id, p.weight])),
-    wantMixed,
-    isMexicano,
-    // 墨式只有拿到真实积分时才「按排名锁场地」；preview 无积分时退化为带轮换的平衡排布
-    lockCourts: isMexicano && !!settings.standings && Object.keys(settings.standings).length > 0,
-    w: scaleWeights({ ...weightsFor(teamSize, isAmericano, wantMixed), ...(tuning?.weights ?? {}) }, profile),
-    settings,
-    dominant: dominantGender(players, wantMixed, byeCount),
-  };
-  // ① 逐轮贪心：每轮在「轮空公平硬约束」内挑轮空与对阵，给后面的整体优化一个像样的起点
-  const st = newState(players);
-  const rounds: EngineRound[] = [];
-  for (let r = 1; r <= settings.rounds; r++) {
-    if (matchesPerRound === 0) {
-      rounds.push({ index: r, matches: [], byes: players.map((p) => p.id) });
-      continue;
-    }
-    const { matches, byes } = planRound(ctx, st, r, rng);
-    record(st, matches, byes);
-    rounds.push({ index: r, matches, byes });
+): EngineSchedule {
+  const seenIds = new Set<number>();
+  for (const p of inputPlayers) {
+    if (seenIds.has(p.id)) throw new Error(`duplicate player id: ${p.id}`);
+    seenIds.add(p.id);
   }
 
-  // ② 轮空计划整体退火：保持每人轮空次数不变，只调整「什么时候歇」，再按新轮空重排对阵
-  if (planByes && matchesPerRound > 0 && byeCount > 0 && settings.rounds >= 2) {
-    const plan = optimizeByes(ctx, rounds.map((r) => r.byes), rng);
-    const changed = plan.some((b, i) => b.length !== rounds[i].byes.length || b.some((id) => !rounds[i].byes.includes(id)));
-    if (changed) {
-      const st2 = newState(players);
-      for (let r = 1; r <= settings.rounds; r++) {
-        const { matches, byes } = planRound(ctx, st2, r, rng, plan[r - 1]);
-        record(st2, matches, byes);
-        rounds[r - 1] = { index: r, matches, byes };
-      }
-    }
-  }
-
-  // ③ 整份赛程退火：对阵换位 + 轮空时机互换
-  annealSchedule(ctx, rounds, rng);
-  // ④ 轮次排序：总次数不变，只让相邻两轮尽量不碰同一对手/搭档（体力代价一并守住）
-  orderRounds(ctx, rounds, rng);
-  // 多起点同分时用的代价：统一按未缩放的基础权重、对成品（排序之后）重算，各起点之间才可比
-  const baseW = { ...weightsFor(teamSize, isAmericano, wantMixed), ...(tuning?.weights ?? {}) };
-  return { rounds, cost: totalCost({ ...ctx, w: baseW }, rounds) };
-}
-
-// ============ 轮空计划退火：人人轮空次数不变，只调整轮空时机 ============
-/**
- * 逐轮贪心决定轮空时只看眼前：混双男女不等时会先把多数性别歇满，少数性别到后面一口气连打；
- * 1 片场地时也可能让同一拨人反复同场。这里把整张「谁在哪轮歇」的表当整体优化：
- * 动作 = 选 p 在 r1 歇、r2 打，选 q 在 r1 打、r2 歇，两人互换这两轮的状态（人人轮空总次数不变；逐轮公平由 PrefixFair 检查）。
- * 目标 = 连打代价（见 streakStep）+ 连续轮空 + 每轮混双最少违例数 + 两两同场次数的方差。
- * 每轮混双最少违例数 = max(0, (|上场男 − 上场女| − 上场未知)/2)，与之后怎么组队无关，是可达下界。
- */
-function optimizeByes(ctx: Ctx, byesByRound: number[][], rng: () => number): number[][] {
-  const { players, byeCount, totalRounds: R, w, wantMixed, matchesPerRound, perCourt } = ctx;
-  const N = players.length;
-  const P = matchesPerRound * perCourt;
-  const idx = new Map<number, number>(players.map((p, i) => [p.id, i]));
-  const gd = players.map((p) => (isMale(p.gender) ? 1 : isFemale(p.gender) ? 2 : 0));
-  const rest = new Uint8Array(N * R);
-  byesByRound.forEach((b, r) => b.forEach((id) => (rest[idx.get(id)! * R + r] = 1)));
-  const streakLB = Math.min(R, Math.ceil(N / byeCount) - 1);
-
-  const runCost = (p: number): number => {
-    let c = 0;
-    let s = 0;
-    for (let r = 0; r < R; r++) {
-      if (rest[p * R + r]) {
-        if (r > 0 && rest[p * R + r - 1]) c += w.consecBye;
-        s = 0;
-      } else {
-        s++;
-        c += streakStep(w, s, streakLB);
-      }
-    }
-    return c;
-  };
-
-  // 每轮上场性别计数
-  const cnt = new Int32Array(R * 3);
-  for (let r = 0; r < R; r++) for (let p = 0; p < N; p++) if (!rest[p * R + r]) cnt[r * 3 + gd[p]]++;
-  const viol = (r: number) => {
-    if (!wantMixed) return 0;
-    const U = cnt[r * 3];
-    const M = cnt[r * 3 + 1];
-    const F = cnt[r * 3 + 2];
-    return Math.max(0, (Math.abs(M - F) - U) / 2);
-  };
-
-  // 两两同场次数（偏离期望越多越贵）
-  const cop = new Int16Array(N * N);
-  for (let r = 0; r < R; r++)
-    for (let a = 0; a < N; a++) {
-      if (rest[a * R + r]) continue;
-      for (let b = a + 1; b < N; b++) if (!rest[b * R + r]) {
-        cop[a * N + b]++;
-        cop[b * N + a]++;
-      }
-    }
-  const expected = (R * P * (P - 1)) / (N * (N - 1));
-  const wCo = w.coplay;
-  /** 切换 p 在 r 轮的上场状态，返回同场方差项的变化；调用前 rest 仍是旧状态 */
-  const toggle = (p: number, r: number): number => {
-    let d = 0;
-    const toPlay = rest[p * R + r] === 1;
-    for (let q = 0; q < N; q++) {
-      if (q === p || rest[q * R + r]) continue;
-      const c = cop[p * N + q];
-      if (toPlay) {
-        d += wCo * (2 * (c - expected) + 1);
-        cop[p * N + q] = c + 1;
-        cop[q * N + p] = c + 1;
-      } else {
-        d += wCo * (-2 * (c - expected) + 1);
-        cop[p * N + q] = c - 1;
-        cop[q * N + p] = c - 1;
-      }
-    }
-    rest[p * R + r] = toPlay ? 0 : 1;
-    cnt[r * 3 + gd[p]] += toPlay ? 1 : -1;
-    return d;
-  };
-
-  const tally = new Int32Array(N);
-  for (let p = 0; p < N; p++) for (let r = 0; r < R; r++) tally[p] += rest[p * R + r];
-  const fair = new PrefixFair(N, R, byeCount, (pp, rr) => rest[pp * R + rr] === 1);
-  const iters = Math.min(BYE_ANNEAL_MAX_ITERS, Math.max(BYE_ANNEAL_MIN_ITERS, BYE_ANNEAL_ITERS_PER_CELL * N * R));
-  let bestRest = rest.slice();
-  let cost = 0;
-  let bestCost = 0; // 相对值即可
-  const T0 = BYE_ANNEAL_T0;
-  const T1 = BYE_ANNEAL_T1;
-  const cand = new Int32Array(N);
-  for (let it = 0; it < iters; it++) {
-    const T = T0 * Math.pow(T1 / T0, it / iters);
-    const p = Math.floor(rng() * N);
-    if (tally[p] === 0 || tally[p] === R) continue;
-    let r1 = Math.floor(rng() * R);
-    while (!rest[p * R + r1]) r1 = Math.floor(rng() * R);
-    let r2 = Math.floor(rng() * R);
-    while (rest[p * R + r2]) r2 = Math.floor(rng() * R);
-    let nc = 0;
-    for (let q = 0; q < N; q++) if (q !== p && !rest[q * R + r1] && rest[q * R + r2]) cand[nc++] = q;
-    if (!nc) continue;
-    const q = cand[Math.floor(rng() * nc)];
-    if (!fair.swapOk(p, q, r1, r2)) continue;
-
-    const before = runCost(p) + runCost(q) + w.mixed * (viol(r1) + viol(r2));
-    let d = 0;
-    d += toggle(q, r1); // q: r1 打 → 歇
-    d += toggle(p, r1); // p: r1 歇 → 打
-    d += toggle(p, r2); // p: r2 打 → 歇
-    d += toggle(q, r2); // q: r2 歇 → 打
-    const after = runCost(p) + runCost(q) + w.mixed * (viol(r1) + viol(r2));
-    d += after - before;
-    if (d <= 0 || rng() < Math.exp(-d / T)) {
-      cost += d;
-      fair.applySwap(p, q, r1, r2);
-      if (cost < bestCost - 1e-9) {
-        bestCost = cost;
-        bestRest = rest.slice();
-      }
-    } else {
-      toggle(q, r2);
-      toggle(p, r2);
-      toggle(p, r1);
-      toggle(q, r1);
-    }
-  }
-  const out: number[][] = [];
-  for (let r = 0; r < R; r++) {
-    const b: number[] = [];
-    // 保持原轮空名单里的顺序习惯：按参赛者输入顺序输出
-    for (let p = 0; p < N; p++) if (bestRest[p * R + r]) b.push(players[p].id);
-    out.push(b);
-  }
-  return out;
-}
-
-// ============ 回炉：整份赛程模拟退火（对阵换位 + 轮空时机互换）============
-/**
- * 逐轮贪心看不见后面几轮。回炉把整份赛程当一个整体优化，两种动作：
- *  ① 同一轮里两个上场位互换（改搭档/对手/场地）；
- *  ② 轮空时机互换：p 在 r1 歇、r2 打，q 在 r1 打、r2 歇 → p 顶 q 在 r1 的位置，q 顶 p 在 r2 的位置。
- *     人人轮空总次数不变、逐轮公平由 PrefixFair 检查，谁和谁同轮上场可以随对阵质量一起调整。
- * 目标 = 对阵代价（搭档/对手/阵容重复、实力差、混双违例）+ 体力代价（连打、连续轮空），与多起点比较口径一致。
- * 代价口径与逐轮贪心一致：同一对搭档第 k 次出现的边际代价 = partner·tri(k−1)，对手同理，
- * 同阵容/同 4 人第 k 次出现的边际代价 = matchup/four·(k−1)。按 Metropolis 准则接受，全程记住最好的一份。
- */
-function annealSchedule(ctx: Ctx, rounds: EngineRound[], rng: () => number): void {
-  const { players, teamSize, perCourt, w, wantMixed, lockCourts, byeCount } = ctx;
-  const N = players.length;
-  const idx = new Map<number, number>(players.map((p, i) => [p.id, i]));
-  const wt = players.map((p) => p.weight);
-  const gd = players.map((p) => (isMale(p.gender) ? 1 : isFemale(p.gender) ? 2 : 0));
-  if (!rounds.length || rounds.some((r) => r.matches.length === 0)) return;
-  const R = rounds.length;
-  const M = rounds[0].matches.length;
-  const P = M * perCourt;
-  const B = byeCount;
-  // sl[r]：上场位 0..P-1；by[r]：轮空位 0..B-1；pos[r·N+p]：p 在 r 轮的位置（< P 上场，≥ P 为轮空位 P+k）
-  const sl: Int32Array[] = [];
-  const by: Int32Array[] = [];
-  const pos = new Int32Array(R * N);
-  rounds.forEach((r, ri) => {
-    const a = new Int32Array(P);
-    let k = 0;
-    for (const m of r.matches) for (const id of [...m.teamA.ids, ...m.teamB.ids]) a[k++] = idx.get(id)!;
-    const b = new Int32Array(B);
-    r.byes.forEach((id, j) => (b[j] = idx.get(id)!));
-    sl.push(a);
-    by.push(b);
-    for (let i = 0; i < P; i++) pos[ri * N + a[i]] = i;
-    for (let j = 0; j < B; j++) pos[ri * N + b[j]] = P + j;
-  });
-
-  const partner = new Int32Array(N * N);
-  const opponent = new Int32Array(N * N);
-  const violCnt = new Int32Array(N);
-  const matchup = new Map<number, number>();
-  const four = new Map<number, number>();
-  const pk = (a: number, b: number) => (a < b ? a * N + b : b * N + a);
-  const NN = N * N;
-
-  const local = (a: Int32Array, m: number): number => {
-    const b = m * perCourt;
-    let sA = 0;
-    let sB = 0;
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (let k = 0; k < perCourt; k++) {
-      const v = wt[a[b + k]];
-      if (k < teamSize) sA += v;
-      else sB += v;
-      if (v < lo) lo = v;
-      if (v > hi) hi = v;
-    }
-    let c = gapCost(w, Math.abs(sA - sB));
-    if (w.spread) c += w.spread * (hi - lo);
-    if (wantMixed) {
-      const g0 = gd[a[b]];
-      const g1 = gd[a[b + 1]];
-      const g2 = gd[a[b + 2]];
-      const g3 = gd[a[b + 3]];
-      if (g0 !== 0 && g0 === g1) c += w.mixed;
-      if (g2 !== 0 && g2 === g3) c += w.mixed;
-    }
-    return c;
-  };
-
-  // 计数增减（提到热循环外，避免每次调用都新建闭包）
-  let acc = 0;
-  let sgn: 1 | -1 = 1;
-  const bumpArr = (arr: Int32Array, k: number, wgt: number) => {
-    if (!wgt) return;
-    if (sgn > 0) {
-      const c = arr[k];
-      acc += wgt * tri(c);
-      arr[k] = c + 1;
-    } else {
-      const c = arr[k] - 1;
-      arr[k] = c;
-      acc -= wgt * tri(c);
-    }
-  };
-  const bumpMap = (mp: Map<number, number>, k: number, wgt: number) => {
-    if (!wgt) return;
-    if (sgn > 0) {
-      const c = mp.get(k) ?? 0;
-      acc += wgt * c;
-      mp.set(k, c + 1);
-    } else {
-      const c = (mp.get(k) ?? 1) - 1;
-      if (c === 0) mp.delete(k);
-      else mp.set(k, c);
-      acc -= wgt * c;
-    }
-  };
-
-  /** 把第 m 场的计数加上(sign=+1)或撤掉(sign=−1)，返回计数类代价的变化 */
-  const apply = (a: Int32Array, m: number, sign: 1 | -1): number => {
-    const b = m * perCourt;
-    acc = 0;
-    sgn = sign;
-    if (teamSize === 2) {
-      const a0 = a[b];
-      const a1 = a[b + 1];
-      const b0 = a[b + 2];
-      const b1 = a[b + 3];
-      bumpArr(partner, pk(a0, a1), w.partner);
-      bumpArr(partner, pk(b0, b1), w.partner);
-      if (wantMixed) {
-        if (gd[a0] !== 0 && gd[a0] === gd[a1]) {
-          bumpArr(violCnt, a0, w.mixShare);
-          bumpArr(violCnt, a1, w.mixShare);
-        }
-        if (gd[b0] !== 0 && gd[b0] === gd[b1]) {
-          bumpArr(violCnt, b0, w.mixShare);
-          bumpArr(violCnt, b1, w.mixShare);
-        }
-      }
-      bumpArr(opponent, pk(a0, b0), w.opponent);
-      bumpArr(opponent, pk(a0, b1), w.opponent);
-      bumpArr(opponent, pk(a1, b0), w.opponent);
-      bumpArr(opponent, pk(a1, b1), w.opponent);
-      const ta = pk(a0, a1);
-      const tb = pk(b0, b1);
-      bumpMap(matchup, ta < tb ? ta * NN + tb : tb * NN + ta, w.matchup);
-      let q0 = a0;
-      let q1 = a1;
-      let q2 = b0;
-      let q3 = b1;
-      let t: number;
-      if (q0 > q1) { t = q0; q0 = q1; q1 = t; }
-      if (q2 > q3) { t = q2; q2 = q3; q3 = t; }
-      if (q0 > q2) { t = q0; q0 = q2; q2 = t; }
-      if (q1 > q3) { t = q1; q1 = q3; q3 = t; }
-      if (q1 > q2) { t = q1; q1 = q2; q2 = t; }
-      bumpMap(four, ((q0 * N + q1) * N + q2) * N + q3, w.four);
-    } else {
-      bumpArr(opponent, pk(a[b], a[b + 1]), w.opponent);
-    }
-    return acc;
-  };
-
-  // 体力代价：逐人逐轮（与 fatigueCost 同口径，轮空次数项在互换下恒定，故省略）
-  const streakLB = B === 0 ? R : Math.min(R, Math.ceil(N / B) - 1);
-  const runCost = (p: number): number => {
-    let c = 0;
-    let s = 0;
-    for (let r = 0; r < R; r++) {
-      if (pos[r * N + p] >= P) {
-        if (r > 0 && pos[(r - 1) * N + p] >= P) c += w.consecBye;
-        s = 0;
-      } else {
-        s++;
-        c += streakStep(w, s, streakLB);
-      }
-    }
-    return c;
-  };
-
-  let cost = 0;
-  for (let r = 0; r < R; r++)
-    for (let m = 0; m < M; m++) {
-      cost += apply(sl[r], m, 1);
-      cost += local(sl[r], m);
-    }
-  if (B > 0) for (let p = 0; p < N; p++) cost += runCost(p);
-  const startCost = cost;
-  let bestCost = cost;
-  let bestSl = sl.map((a) => a.slice());
-  let bestBy = by.map((a) => a.slice());
-
-  const snapshot = () => {
-    bestSl = sl.map((a) => a.slice());
-    bestBy = by.map((a) => a.slice());
-  };
-
-  const iters = Math.min(ANNEAL_MAX_ITERS, Math.max(ANNEAL_MIN_ITERS, ANNEAL_ITERS_PER_SLOT * R * (P + B)));
-  const T0 = ANNEAL_T0;
-  const T1 = ANNEAL_T1;
-  const jointOk = B > 0 && R >= 2 && !lockCourts;
-  const fair = jointOk ? new PrefixFair(N, R, B, (pp, rr) => pos[rr * N + pp] >= P) : null;
-  for (let it = 0; it < iters; it++) {
-    const T = T0 * Math.pow(T1 / T0, it / iters);
-    if (jointOk && rng() < ANNEAL_JOINT_SHARE) {
-      // ② 轮空时机互换
-      const r1 = Math.floor(rng() * R);
-      const k1 = Math.floor(rng() * B);
-      const p = by[r1][k1];
-      let r2 = Math.floor(rng() * (R - 1));
-      if (r2 >= r1) r2++;
-      const i2 = pos[r2 * N + p];
-      if (i2 >= P) continue; // p 在 r2 也歇
-      const k2 = Math.floor(rng() * B);
-      const q = by[r2][k2];
-      const i1 = pos[r1 * N + q];
-      if (i1 >= P) continue; // q 在 r1 也歇
-      if (!fair!.swapOk(p, q, r1, r2)) continue; // 逐轮轮空公平
-      const c1 = Math.floor(i1 / perCourt);
-      const c2 = Math.floor(i2 / perCourt);
-      const before = runCost(p) + runCost(q);
-      let d = -local(sl[r1], c1) + apply(sl[r1], c1, -1) - local(sl[r2], c2) + apply(sl[r2], c2, -1);
-      const doSwap = () => {
-        const tp = sl[r1][i1];
-        sl[r1][i1] = by[r1][k1];
-        by[r1][k1] = tp;
-        const tq = sl[r2][i2];
-        sl[r2][i2] = by[r2][k2];
-        by[r2][k2] = tq;
-        pos[r1 * N + sl[r1][i1]] = i1;
-        pos[r1 * N + by[r1][k1]] = P + k1;
-        pos[r2 * N + sl[r2][i2]] = i2;
-        pos[r2 * N + by[r2][k2]] = P + k2;
-      };
-      doSwap();
-      d += apply(sl[r1], c1, 1) + local(sl[r1], c1) + apply(sl[r2], c2, 1) + local(sl[r2], c2);
-      d += runCost(p) + runCost(q) - before;
-      if (d <= 0 || rng() < Math.exp(-d / T)) {
-        cost += d;
-        fair!.applySwap(p, q, r1, r2);
-        if (cost < bestCost - 1e-9) {
-          bestCost = cost;
-          snapshot();
-        }
-      } else {
-        apply(sl[r1], c1, -1);
-        apply(sl[r2], c2, -1);
-        doSwap(); // 互换是对合，再换一次即还原
-        apply(sl[r1], c1, 1);
-        apply(sl[r2], c2, 1);
-      }
-      continue;
-    }
-    // ① 同轮上场位互换
-    const ri = Math.floor(rng() * R);
-    const a = sl[ri];
-    const i = Math.floor(rng() * P);
-    let j = Math.floor(rng() * (P - 1));
-    if (j >= i) j++;
-    if (Math.floor(i / teamSize) === Math.floor(j / teamSize)) continue;
-    const ci = Math.floor(i / perCourt);
-    const cj = Math.floor(j / perCourt);
-    if (lockCourts && ci !== cj) continue;
-    if (teamSize === 1 && ci === cj) continue;
-    const two = ci !== cj;
-    let delta = -local(a, ci) + apply(a, ci, -1);
-    if (two) delta += -local(a, cj) + apply(a, cj, -1);
-    let t = a[i];
-    a[i] = a[j];
-    a[j] = t;
-    delta += apply(a, ci, 1) + local(a, ci);
-    if (two) delta += apply(a, cj, 1) + local(a, cj);
-    if (delta <= 0 || rng() < Math.exp(-delta / T)) {
-      cost += delta;
-      // pos 对同轮互换只需更新两人的位置
-      pos[ri * N + a[i]] = i;
-      pos[ri * N + a[j]] = j;
-      if (cost < bestCost - 1e-9) {
-        bestCost = cost;
-        snapshot();
-      }
-    } else {
-      apply(a, ci, -1);
-      if (two) apply(a, cj, -1);
-      t = a[i];
-      a[i] = a[j];
-      a[j] = t;
-      apply(a, ci, 1);
-      if (two) apply(a, cj, 1);
-    }
-  }
-
-  if (bestCost < startCost - 1e-9) {
-    rounds.forEach((r, ri) => {
-      const ids = Array.from(bestSl[ri], (k) => players[k].id);
-      const matches: EngineMatch[] = [];
-      for (let m = 0; m < M; m++) {
-        const b = m * perCourt;
-        matches.push(makeMatch(0, ids.slice(b, b + teamSize), ids.slice(b + teamSize, b + perCourt), ctx.weightOf));
-      }
-      if (!lockCourts) matches.sort((x, y) => y.teamA.strength + y.teamB.strength - (x.teamA.strength + x.teamB.strength));
-      matches.forEach((mm, k) => (mm.courtNo = k + 1));
-      r.matches = matches;
-      r.byes = Array.from(bestBy[ri], (k) => players[k].id);
-    });
-  }
-}
-
-// ============ 轮次排序：相邻两轮少碰同一拨人 ============
-/**
- * 换轮次顺序不改变任何搭档/对手/阵容的总次数，只影响「刚打完又碰上」和轮空节奏。
- * 边权 = 两轮之间的共同对手对 × adjOpponent + 共同搭档 × adjPartner + 同 4 人同场 × adjFour；
- * 另加体力代价（连打阶梯 + 连续轮空），并要求排列后仍逐轮轮空公平；对排列做退火（交换两轮 / 翻转一段），原地改写 rounds 的顺序与 index。
- */
-function orderRounds(ctx: Ctx, rounds: EngineRound[], rng: () => number): void {
-  const R = rounds.length;
-  if (R < 3 || rounds[0].matches.length === 0) return;
-  const { players, byeCount, w, lockCourts } = ctx;
-  if (lockCourts) return; // 墨式按积分锁场地时轮次顺序有意义，不动
-  const N = players.length;
-  const K = Math.max(2, N);
-  const pk = (a: number, b: number) => (a < b ? a * K + b : b * K + a);
-  // 每轮的对手对、搭档对、同场 4 人集合
-  const oppSets: Set<number>[] = [];
-  const ptnSets: Set<number>[] = [];
-  const fourSets: Set<number>[] = [];
-  for (const r of rounds) {
-    const o = new Set<number>();
-    const p = new Set<number>();
-    const f = new Set<number>();
-    for (const m of r.matches) {
-      for (const a of m.teamA.ids) for (const b of m.teamB.ids) o.add(pk(a, b));
-      for (const T of [m.teamA.ids, m.teamB.ids]) if (T.length === 2) p.add(pk(T[0], T[1]));
-      if (m.teamA.ids.length === 2) {
-        const q = [...m.teamA.ids, ...m.teamB.ids].sort((x, y) => x - y);
-        f.add(((q[0] * K + q[1]) * K + q[2]) * K + q[3]);
-      }
-    }
-    oppSets.push(o);
-    ptnSets.push(p);
-    fourSets.push(f);
-  }
-  const common = (x: Set<number>, y: Set<number>) => {
-    let c = 0;
-    for (const v of x) if (y.has(v)) c++;
-    return c;
-  };
-  const W: number[][] = Array.from({ length: R }, () => new Array(R).fill(0));
-  for (let i = 0; i < R; i++)
-    for (let j = i + 1; j < R; j++) {
-      const c = w.adjOpponent * common(oppSets[i], oppSets[j]) + w.adjPartner * common(ptnSets[i], ptnSets[j]) + w.adjFour * common(fourSets[i], fourSets[j]);
-      W[i][j] = c;
-      W[j][i] = c;
-    }
-  const idx = new Map<number, number>(players.map((pl, i) => [pl.id, i]));
-  const rest: Uint8Array[] = rounds.map((r) => {
-    const a = new Uint8Array(N);
-    for (const id of r.byes) a[idx.get(id)!] = 1;
-    return a;
-  });
-  const streakLB = byeCount === 0 ? R : Math.min(R, Math.ceil(N / byeCount) - 1);
-  const prefLo = Array.from({ length: R }, (_, k) => Math.floor(((k + 1) * byeCount) / N));
-  const prefHi = Array.from({ length: R }, (_, k) => Math.ceil(((k + 1) * byeCount) / N));
-  /** 体力代价；排出来的顺序违反逐轮轮空公平时返回 Infinity（不接受） */
-  const fatigue = (ord: number[]): number => {
-    if (byeCount === 0) return 0;
-    let c = 0;
-    for (let p = 0; p < N; p++) {
-      let s = 0;
-      let rested = 0;
-      for (let k = 0; k < R; k++) {
-        if (rest[ord[k]][p]) {
-          rested++;
-          if (k > 0 && rest[ord[k - 1]][p]) c += w.consecBye;
-          s = 0;
-        } else {
-          s++;
-          c += streakStep(w, s, streakLB);
-        }
-        if (rested < prefLo[k] || rested > prefHi[k]) return Infinity;
-      }
-    }
-    return c;
-  };
-  const adj = (ord: number[]) => {
-    let c = 0;
-    for (let k = 0; k + 1 < R; k++) c += W[ord[k]][ord[k + 1]];
-    return c;
-  };
-  let ord = rounds.map((_, i) => i);
-  let cost = adj(ord) + fatigue(ord);
-  let best = ord.slice();
-  let bestCost = cost;
-  if (bestCost === 0) return;
-  // 有轮空时每次评估要 O(N·R)，按总工作量收缩迭代数
-  const perEval = byeCount === 0 ? R : N * R;
-  const iters = Math.min(ORDER_MAX_ITERS, ORDER_ITERS_PER_PAIR * R * R, Math.floor(ORDER_WORK_BUDGET / perEval));
-  for (let it = 0; it < iters; it++) {
-    const T = ORDER_T0 * Math.pow(ORDER_T1 / ORDER_T0, it / iters);
-    let i = Math.floor(rng() * R);
-    let j = Math.floor(rng() * R);
-    if (i === j) continue;
-    if (i > j) [i, j] = [j, i];
-    const cand = ord.slice();
-    if (rng() < 0.5) [cand[i], cand[j]] = [cand[j], cand[i]];
-    else cand.splice(i, j - i + 1, ...cand.slice(i, j + 1).reverse());
-    const f = fatigue(cand);
-    if (f === Infinity) continue;
-    const c = adj(cand) + f;
-    const d = c - cost;
-    if (d <= 0 || rng() < Math.exp(-d / T)) {
-      ord = cand;
-      cost = c;
-      if (cost < bestCost - 1e-9) {
-        bestCost = cost;
-        best = ord.slice();
-      }
-    }
-  }
-  const snapshot = rounds.slice();
-  best.forEach((from, k) => {
-    rounds[k] = { ...snapshot[from], index: k + 1 };
-  });
-}
-
-/**
- * 成品赛程的完整代价（与各阶段同口径）：按轮次顺序逐场累加边际对阵代价（重复/实力差/混双），
- * 加体力代价与相邻两轮重合代价。只用于多起点在 scheduleQuality 同分时打破平手。
- */
-function totalCost(ctx: Ctx, rounds: EngineRound[]): number {
-  const { players, w } = ctx;
-  const st = newState(players);
-  let c = 0;
-  for (const r of rounds) {
-    for (const m of r.matches) {
-      const slots = [...m.teamA.ids, ...m.teamB.ids];
-      c += matchCostOf(ctx, st, slots, 0);
-      record(st, [m], []);
-    }
-    record(st, [], r.byes);
-  }
-  c += fatigueCost(ctx, rounds);
-  const pk = (a: number, b: number) => (a < b ? a * PAIR_BASE + b : b * PAIR_BASE + a);
-  for (let i = 1; i < rounds.length; i++) {
-    const prevOpp = new Set<number>();
-    const prevPtn = new Set<number>();
-    for (const m of rounds[i - 1].matches) {
-      for (const a of m.teamA.ids) for (const b of m.teamB.ids) prevOpp.add(pk(a, b));
-      for (const T of [m.teamA.ids, m.teamB.ids]) if (T.length === 2) prevPtn.add(pk(T[0], T[1]));
-    }
-    for (const m of rounds[i].matches) {
-      for (const a of m.teamA.ids) for (const b of m.teamB.ids) if (prevOpp.has(pk(a, b))) c += w.adjOpponent;
-      for (const T of [m.teamA.ids, m.teamB.ids]) if (T.length === 2 && prevPtn.has(pk(T[0], T[1]))) c += w.adjPartner;
-    }
-  }
-  return c;
-}
-
-/** 轮空/体力代价（与 planRound 的位置代价同口径，从成品赛程重算，用于多起点比较） */
-function fatigueCost(ctx: Ctx, rounds: EngineRound[]): number {
-  const { players, byeCount, totalRounds, w } = ctx;
-  const N = players.length;
-  const streakLB = byeCount === 0 ? totalRounds : Math.min(totalRounds, Math.ceil(N / byeCount) - 1);
-  const streak = new Map<number, number>(players.map((p) => [p.id, 0]));
-  const tally = new Map<number, number>(players.map((p) => [p.id, 0]));
-  let cost = 0;
-  rounds.forEach((r, ri) => {
-    const byes = new Set(r.byes);
-    for (const p of players) {
-      if (byes.has(p.id)) {
-        cost += w.tally * tally.get(p.id)! + (ri > 0 && streak.get(p.id)! === 0 ? w.consecBye : 0);
-        tally.set(p.id, tally.get(p.id)! + 1);
-        streak.set(p.id, 0);
-      } else if (r.matches.length) {
-        const s = streak.get(p.id)! + 1;
-        cost += streakStep(w, s, streakLB);
-        streak.set(p.id, s);
-      }
-    }
-  });
-  return cost;
-}
-
-/** 混双且有轮空、男女人数不等时，人多的那一性别（需要多轮空一些才能让每队凑齐一男一女） */
-function dominantGender(players: EnginePlayer[], wantMixed: boolean, byeCount: number): Gender | null {
-  if (!wantMixed || byeCount === 0) return null;
-  let M = 0;
-  let F = 0;
-  for (const p of players) {
-    if (isMale(p.gender)) M++;
-    else if (isFemale(p.gender)) F++;
-  }
-  if (M === F) return null;
-  return M > F ? Gender.MALE : Gender.FEMALE;
-}
-
-// 排名分：墨式=积分(缺省回退水平权重)；其余=水平权重
-function rankingOf(ctx: Ctx, playing: EnginePlayer[]): Map<number, number> {
-  const m = new Map<number, number>();
-  for (const p of playing) {
-    const live = ctx.settings.standings?.[p.id];
-    m.set(p.id, ctx.isMexicano && live != null ? live : p.weight);
-  }
-  return m;
-}
-
-// ============ 选轮空起点：公平优先 → 连打长者先歇 → 混双按性别补齐 ============
-/**
- * 1) 轮空次数少的先歇；
- * 2) 同一轮空次数层内：连续上场轮数长者先歇 → 出场多者先歇 → 随机；
- * 3) 混双：在同一层内按「让上场的人男女尽量对等」逐个挑性别。
- * 这只是局部搜索的起点；搜索阶段允许在「最终轮空差 ≤ 1 仍可达」的硬约束内继续调整。
- */
-function initialByes(ctx: Ctx, st: State, rng: () => number, domCap: number): number[] {
-  const { players, byeCount, wantMixed, dominant } = ctx;
-  if (byeCount === 0) return [];
-  let domTaken = 0;
-  const isDom = (g?: Gender) => dominant !== null && g === dominant;
-  const order = shuffle(players, rng).sort((a, b) => {
-    const t = st.byeTally.get(a.id)! - st.byeTally.get(b.id)!;
-    if (t !== 0) return t;
-    const s = st.streak.get(b.id)! - st.streak.get(a.id)!;
-    if (s !== 0) return s;
-    return st.appearances.get(b.id)! - st.appearances.get(a.id)!;
-  });
-
-  let M = 0;
-  let F = 0;
-  let U = 0;
-  for (const p of players) {
-    if (isMale(p.gender)) M++;
-    else if (isFemale(p.gender)) F++;
-    else U++;
-  }
-  const excess = () => Math.max(0, Math.abs(M - F) - U);
-  const remove = (g: Gender) => {
-    if (isMale(g)) M--;
-    else if (isFemale(g)) F--;
-    else U--;
-  };
-  const excessAfter = (g: Gender) => {
-    remove(g);
-    const e = excess();
-    if (isMale(g)) M++;
-    else if (isFemale(g)) F++;
-    else U++;
-    return e;
-  };
-
-  const byes: number[] = [];
-  let need = byeCount;
-  let i = 0;
-  while (need > 0 && i < order.length) {
-    const tally = st.byeTally.get(order[i].id)!;
-    let j = i;
-    while (j < order.length && st.byeTally.get(order[j].id)! === tally) j++;
-    const cls = order.slice(i, j);
-    i = j;
-    if (cls.length <= need || !wantMixed) {
-      const take = cls.slice(0, need);
-      for (const p of take) {
-        byes.push(p.id);
-        remove(p.gender);
-        if (isDom(p.gender)) domTaken++;
-      }
-      need -= take.length;
-      continue;
-    }
-    const remaining = [...cls];
-    while (need > 0 && remaining.length) {
-      let bestIdx = 0;
-      let bestE = Infinity;
-      const seenGender = new Set<Gender>();
-      for (let k = 0; k < remaining.length; k++) {
-        const g = remaining[k].gender ?? Gender.UNKNOWN;
-        if (seenGender.has(g)) continue;
-        seenGender.add(g);
-        // 主导性别额度用完后不再优先让其轮空（把额度留给后面几轮，避免另一性别连打到底）
-        const e = isDom(g) && domTaken >= domCap ? Infinity : excessAfter(g);
-        if (e < bestE) {
-          bestE = e;
-          bestIdx = k;
-        }
-      }
-      if (bestE === Infinity) bestIdx = 0; // 只剩主导性别可选
-      const p = remaining.splice(bestIdx, 1)[0];
-      byes.push(p.id);
-      remove(p.gender);
-      if (isDom(p.gender)) domTaken++;
-      need--;
-    }
-  }
-  return byes;
-}
-
-// ============ 单场代价（排布与回炉共用）============
-function matchCostOf(ctx: Ctx, st: State, slots: number[], m: number): number {
-  const { teamSize, perCourt, weightOf, genderOf, wantMixed, w } = ctx;
-  const base = m * perCourt;
-  let cost = 0;
-  let sA = 0;
-  let sB = 0;
-  let wMin = Infinity;
-  let wMax = -Infinity;
-  for (let t = 0; t < 2; t++) {
-    const off = base + t * teamSize;
-    let s = 0;
-    for (let k = 0; k < teamSize; k++) {
-      const wt = weightOf.get(slots[off + k])!;
-      s += wt;
-      if (wt < wMin) wMin = wt;
-      if (wt > wMax) wMax = wt;
-    }
-    if (t === 0) sA = s;
-    else sB = s;
-    if (teamSize === 2) {
-      const a = slots[off];
-      const b = slots[off + 1];
-      const c = st.partnerCount.get(pairKey(a, b)) ?? 0;
-      if (c) cost += w.partner * tri(c);
-      if (wantMixed && sameKnownGender(a, b, genderOf))
-        cost += w.mixed + w.mixShare * (tri(st.violCount.get(a) ?? 0) + tri(st.violCount.get(b) ?? 0));
-    }
-  }
-  for (let x = 0; x < teamSize; x++)
-    for (let y = 0; y < teamSize; y++) {
-      const c = st.opponentCount.get(pairKey(slots[base + x], slots[base + teamSize + y])) ?? 0;
-      if (c) cost += w.opponent * tri(c);
-    }
-  if (teamSize === 2 && st.matchupCount.size) {
-    const K = st.K;
-    const a0 = slots[base];
-    const a1 = slots[base + 1];
-    const b0 = slots[base + 2];
-    const b1 = slots[base + 3];
-    const ta = a0 < a1 ? a0 * K + a1 : a1 * K + a0;
-    const tb = b0 < b1 ? b0 * K + b1 : b1 * K + b0;
-    const mk = ta < tb ? ta * K * K + tb : tb * K * K + ta;
-    let q0 = a0;
-    let q1 = a1;
-    let q2 = b0;
-    let q3 = b1;
-    let t: number;
-    if (q0 > q1) { t = q0; q0 = q1; q1 = t; }
-    if (q2 > q3) { t = q2; q2 = q3; q3 = t; }
-    if (q0 > q2) { t = q0; q0 = q2; q2 = t; }
-    if (q1 > q3) { t = q1; q1 = q3; q3 = t; }
-    if (q1 > q2) { t = q1; q1 = q2; q2 = t; }
-    const fk = ((q0 * K + q1) * K + q2) * K + q3;
-    cost += w.matchup * (st.matchupCount.get(mk) ?? 0) + w.four * (st.fourCount.get(fk) ?? 0);
-  }
-  cost += gapCost(w, Math.abs(sA - sB));
-  if (w.spread) cost += w.spread * (wMax - wMin);
-  return cost;
-}
-
-// ============ 排布一轮：轮空 + 对阵一起做多起点两两交换局部搜索 ============
-interface RoundPlan {
-  matches: EngineMatch[];
-  byes: number[];
-}
-
-function planRound(ctx: Ctx, st: State, roundIndex: number, rng: () => number, fixedByes?: number[]): RoundPlan {
-  const { players, teamSize, perCourt, matchesPerRound: M, byeCount, totalRounds, weightOf, genderOf, wantMixed, lockCourts, w, dominant } = ctx;
-  const N = players.length;
-  const P = M * perCourt;
-  const roundsLeft = totalRounds - roundIndex; // 本轮之后还剩几轮
-  const isDom = (id: number) => dominant !== null && genderOf.get(id) === dominant;
-
-  // ---- 轮空公平硬约束：最终人人轮空次数 ∈ {lo, hi}，且后续每轮仍凑得出 byeCount 个可轮空的人
-  const totalByes = totalRounds * byeCount;
-  const lo = Math.floor(totalByes / N);
-  const hi = Math.ceil(totalByes / N);
-  const tallyOf = (id: number) => st.byeTally.get(id)!;
-  // 连打理论下界：前 ceil(N/轮空数)−1 轮的轮空人次不够让每人歇一次，必有人连打这么多轮
-  const streakLB = byeCount === 0 ? totalRounds : Math.min(totalRounds, Math.ceil(N / byeCount) - 1);
-
-  /**
-   * 混双主导性别本轮轮空上限：把「在最终轮空差 ≤ 1 约束下主导性别还能轮空的人次」按剩余轮数均摊。
-   * 每轮都按当前轮空次数重算，某轮被公平约束逼着多歇了几个主导性别，后面几轮自动收紧而不是直接归零。
-   * 总违例只与主导性别轮空总人次有关、与分布无关，均摊既拿到最少违例，又不让另一性别连打到底。
-   */
-  let domCap = Infinity;
-  if (dominant) {
-    let domCapacity = 0;
-    let othersNeed = 0;
-    for (const p of players) {
-      const t = tallyOf(p.id);
-      if (isDom(p.id)) domCapacity += hi - t;
-      else othersNeed += Math.max(0, lo - t);
-    }
-    const remainingByes = (roundsLeft + 1) * byeCount;
-    const budget = Math.max(0, Math.min(domCapacity, remainingByes - othersNeed));
-    domCap = Math.min(byeCount, Math.ceil(budget / (roundsLeft + 1)));
-  }
-
-  /**
-   * 轮空公平硬约束（逐轮）：第 r 轮打完时，每人累计轮空次数 ∈ [⌊r·B/N⌋, ⌈r·B/N⌉]。
-   * 等价于「没轮过一遍空的人之前，谁都不歇第二次」：局长任何时候结束活动，大家的上场次数差都 ≤ 1，
-   * 整场结束时的 {lo, hi} 自然满足。本轮开始前人人已在上一轮的区间内，所以只需检查换进/换出的两个人（O(1)）。
-   */
-  const prefLo = Math.floor((roundIndex * byeCount) / N);
-  const prefHi = Math.ceil((roundIndex * byeCount) / N);
-
-  // ---- 位置代价：上场者按连打阶梯（streakStep）计，轮空者按已轮空次数与"刚歇过又歇"计
-  const playCost = (id: number) => {
-    const s = st.streak.get(id)! + 1; // 若本轮上场，连打会变成多少
-    return streakStep(w, s, streakLB);
-  };
-  const restCost = (id: number) => w.tally * tallyOf(id) + (roundIndex > 1 && st.streak.get(id)! === 0 ? w.consecBye : 0);
-
-  const matchCost = (slots: number[], m: number) => matchCostOf(ctx, st, slots, m);
-
-  const sameTeam = (i: number, j: number) => Math.floor(i / teamSize) === Math.floor(j / teamSize);
-  const courtOf = (i: number) => Math.floor(i / perCourt);
-
-  /** slots[0..P) 为上场位（按场地/队伍连续排列），slots[P..N) 为轮空位 */
-  const descend = (init: number[]): { slots: number[]; cost: number } => {
-    const slots = [...init];
-    const mc: number[] = [];
-    for (let m = 0; m < M; m++) mc.push(matchCost(slots, m));
-    let pos = 0;
-    for (let i = 0; i < P; i++) pos += playCost(slots[i]);
-    for (let i = P; i < N; i++) pos += restCost(slots[i]);
-    let cost = mc.reduce((s, x) => s + x, 0) + pos;
-    let domByes = 0;
-    for (let i = P; i < N; i++) if (isDom(slots[i])) domByes++;
-
-    let improved = true;
-    while (improved) {
-      improved = false;
-      // (a) 上场位之间互换
-      for (let i = 0; i < P; i++) {
-        for (let j = i + 1; j < P; j++) {
-          if (sameTeam(i, j)) continue;
-          const ci = courtOf(i);
-          const cj = courtOf(j);
-          if (lockCourts && ci !== cj) continue;
-          if (teamSize === 1 && ci === cj) continue; // 单打同场 A/B 互换无意义
-          const a = slots[i];
-          slots[i] = slots[j];
-          slots[j] = a;
-          const ni = matchCost(slots, ci);
-          const nj = ci === cj ? 0 : matchCost(slots, cj);
-          const delta = ni - mc[ci] + (ci === cj ? 0 : nj - mc[cj]);
-          if (delta < -1e-9) {
-            mc[ci] = ni;
-            if (ci !== cj) mc[cj] = nj;
-            cost += delta;
-            improved = true;
-          } else {
-            slots[j] = slots[i];
-            slots[i] = a;
-          }
-        }
-      }
-      // (b) 上场位 ↔ 轮空位互换（受逐轮公平硬约束）。轮空已由整体计划定死、或墨式按积分锁场地时跳过：
-      //     锁场地时换进来的人会落在别人的场地位上，绕开「只许同场内调整」
-      if (byeCount > 0 && !fixedByes && !lockCourts) {
-        for (let i = 0; i < P; i++) {
-          for (let j = P; j < N; j++) {
-            const p = slots[i]; // 将要歇
-            const q = slots[j]; // 将要上
-            if (tallyOf(p) + 1 > prefHi || tallyOf(q) < prefLo) continue;
-            const domDelta = (isDom(p) ? 1 : 0) - (isDom(q) ? 1 : 0);
-            if (domDelta > 0 && domByes + domDelta > domCap) continue; // 主导性别轮空额度已用满
-            slots[i] = q;
-            slots[j] = p;
-            const ci = courtOf(i);
-            const ni = matchCost(slots, ci);
-            const dpos = playCost(q) - playCost(p) + restCost(p) - restCost(q);
-            const delta = ni - mc[ci] + dpos;
-            if (delta < -1e-9) {
-              mc[ci] = ni;
-              pos += dpos;
-              cost += delta;
-              domByes += domDelta;
-              improved = true;
-            } else {
-              slots[i] = p;
-              slots[j] = q;
-            }
-          }
-        }
-      }
-    }
-    return { slots, cost };
-  };
-
-  // ---- 起点：轮空用公平贪心；上场部分用 排名切块 / 混双配对 / 少重复贪心 / 随机
-  const byes0 = fixedByes ?? initialByes(ctx, st, rng, domCap);
-  const byeSet0 = new Set(byes0);
-  const playing = players.filter((p) => !byeSet0.has(p.id));
-  const ids = playing.map((p) => p.id);
-  const ranking = rankingOf(ctx, playing);
-  let inits: number[][];
-  if (lockCourts) {
-    inits = [wantMixed ? rankChunkMixedInit(playing, ranking, rng) : rankChunkInit(playing, teamSize, ranking, rng)];
-  } else {
-    // 按模式把最像样的起点排前面，再按规模截断（上场位多时逐轮贪心很贵，靠后面的整体退火兜底）
-    const social = ctx.settings.mode === GroupMode.ROTATION && ctx.settings.rotation === RotationKind.AMERICANO;
-    const rank = rankChunkInit(playing, teamSize, ranking, rng);
-    const greedy = greedyRepeatInit(ids, teamSize, st, rng);
-    inits = social ? [greedy, rank] : [rank, greedy];
-    if (wantMixed) inits.unshift(mixedPairInit(playing, weightOf, rng));
-    const roundRestarts = P <= 16 ? ROUND_RESTARTS : P <= 32 ? 2 : 1;
-    while (inits.length < roundRestarts) inits.push(shuffle(ids, rng));
-    inits = inits.slice(0, roundRestarts);
-  }
-
-  let best: { slots: number[]; cost: number } | null = null;
-  for (const init of inits) {
-    const r = descend([...init, ...byes0]);
-    if (!best || r.cost < best.cost - 1e-9) best = r;
-  }
-
-  // ---- 成场：court 1 = 总实力最强的一场（锁场地时保持排名顺序）
-  const matches: EngineMatch[] = [];
-  for (let m = 0; m < M; m++) {
-    const base = m * perCourt;
-    matches.push(makeMatch(0, best!.slots.slice(base, base + teamSize), best!.slots.slice(base + teamSize, base + perCourt), weightOf));
-  }
-  if (!lockCourts) matches.sort((x, y) => y.teamA.strength + y.teamB.strength - (x.teamA.strength + x.teamB.strength));
-  matches.forEach((m, i) => (m.courtNo = i + 1));
-  return { matches, byes: best!.slots.slice(P) };
-}
-
-/** 按排名降序切块，场内 a>=b>=c>=d → {a,d} vs {b,c}（单打 a vs b） */
-function rankChunkInit(playing: EnginePlayer[], teamSize: number, ranking: Map<number, number>, rng: () => number): number[] {
-  const sorted = shuffle(playing, rng).sort((a, b) => ranking.get(b.id)! - ranking.get(a.id)!);
-  const slots: number[] = [];
+  const N = inputPlayers.length;
+  const teamSize = inputSettings.playType === PlayType.DOUBLES ? 2 : 1;
   const perCourt = teamSize * 2;
-  for (let c = 0; c * perCourt < sorted.length; c++) {
-    const chunk = sorted.slice(c * perCourt, c * perCourt + perCourt);
-    if (teamSize === 1) slots.push(chunk[0].id, chunk[1].id);
-    else slots.push(chunk[0].id, chunk[3].id, chunk[1].id, chunk[2].id);
+  const courtCount = Math.floor(inputSettings.courtCount);
+  const R = Math.max(0, Math.floor(inputSettings.rounds));
+  const sanitizedSettings: EngineSettings = { ...inputSettings, courtCount, rounds: R };
+
+  if (N < perCourt || courtCount <= 0 || R <= 0) {
+    const emptyRounds: EngineRound[] = Array.from({ length: R }, (_, r) => ({
+      index: startRoundIndex + r,
+      matches: [],
+      byes: inputPlayers.map((p) => p.id),
+    }));
+    return {
+      rounds: emptyRounds,
+      metrics: {
+        totalMatches: 0,
+        rounds: R,
+        appearancesMin: 0,
+        appearancesMax: 0,
+        byePerRound: N,
+        repeatPartnerPairs: 0,
+        repeatOpponentPairs: 0,
+        mixedViolations: 0,
+        maxConsecutivePlays: 0,
+        sameMatchupRepeats: 0,
+        maxPartnerCount: 0,
+        maxOpponentCount: 0,
+        avgStrengthGap: 0,
+      },
+    };
   }
-  return slots;
-}
 
-/**
- * 墨式按积分锁场地 + 混双：按性别分别排名，每片场地取剩余积分最高的 2 男 2 女（不够时用未知性别补，再不够用剩余积分最高者），
- * 场内按「强男配弱女 vs 弱男配强女」摆位。只按个人积分切块会让积分前四恰好全是男生、整场男男对男男。
- */
-function rankChunkMixedInit(playing: EnginePlayer[], ranking: Map<number, number>, rng: () => number): number[] {
-  const byRank = shuffle(playing, rng).sort((a, b) => ranking.get(b.id)! - ranking.get(a.id)!);
-  const males = byRank.filter((p) => isMale(p.gender));
-  const females = byRank.filter((p) => isFemale(p.gender));
-  const others = byRank.filter((p) => !isMale(p.gender) && !isFemale(p.gender));
-  const slots: number[] = [];
-  const courts = Math.floor(playing.length / 4);
-  for (let c = 0; c < courts; c++) {
-    const m = males.splice(0, 2);
-    const f = females.splice(0, 2);
-    const court = [...m, ...f];
-    while (court.length < 4 && others.length) court.push(others.shift()!);
-    while (court.length < 4) {
-      // 某一性别用完：从剩余人里取积分最高的
-      const pool = [males[0], females[0]].filter(Boolean).sort((a, b) => ranking.get(b.id)! - ranking.get(a.id)!);
-      const pick = pool[0];
-      (isMale(pick.gender) ? males : females).shift();
-      court.push(pick);
+  const { ctx, baseWeights, qualityOff } = buildContext(inputPlayers, sanitizedSettings, history, tuning);
+  const seedBase = sanitizedSettings.seed ?? 1;
+  const complexity = ctx.R * ctx.activeCourts * ctx.perCourt;
+  const numRestarts = complexity > 240 ? 1 : complexity > 80 ? 2 : RESTART_PROFILES.length;
+
+  let bestRounds: InternalRound[] | null = null;
+  let bestEval: EvalResult | null = null;
+
+  for (let p = 0; p < numRestarts; p++) {
+    const rng = mulberry32(seedBase * 100003 + p * 7919 + 17);
+    const w = applyProfile(baseWeights, RESTART_PROFILES[p]);
+    const state = createInitialState(ctx);
+    const rounds: InternalRound[] = [];
+
+    for (let r = 0; r < ctx.R; r++) {
+      const round = planSingleRound(ctx, state, w, rng);
+      rounds.push(round);
+      advanceStateWithRound(ctx, state, round);
     }
-    const cm = court.filter((p) => isMale(p.gender));
-    const cf = court.filter((p) => isFemale(p.gender));
-    if (cm.length === 2 && cf.length === 2) slots.push(cm[0].id, cf[1].id, cm[1].id, cf[0].id);
-    else {
-      court.sort((a, b) => ranking.get(b.id)! - ranking.get(a.id)!);
-      slots.push(court[0].id, court[3].id, court[1].id, court[2].id);
-    }
-  }
-  return slots;
-}
 
-/** 混双起点：先男女配对，再让剩余的同性与 UNKNOWN 配，最后同性凑对；队伍按实力降序相邻成场 */
-function mixedPairInit(playing: EnginePlayer[], weightOf: Map<number, number>, rng: () => number): number[] {
-  const pool = shuffle(playing, rng).sort((a, b) => b.weight - a.weight);
-  const males = pool.filter((p) => isMale(p.gender));
-  const females = pool.filter((p) => isFemale(p.gender));
-  const unknown = pool.filter((p) => !isMale(p.gender) && !isFemale(p.gender));
-  const teams: number[][] = [];
-  while (males.length && females.length) teams.push([males.shift()!.id, females.shift()!.id]);
-  const rest = [...males, ...females];
-  while (rest.length && unknown.length) teams.push([rest.shift()!.id, unknown.shift()!.id]);
-  const tail = [...rest, ...unknown];
-  while (tail.length >= 2) teams.push([tail.shift()!.id, tail.shift()!.id]);
-  const strength = (t: number[]) => t.reduce((s, id) => s + weightOf.get(id)!, 0);
-  teams.sort((a, b) => strength(b) - strength(a));
-  const slots: number[] = [];
-  for (const t of teams) slots.push(...t);
-  return slots;
-}
+    optimizeByes(ctx, rounds);
+    polishSchedule(ctx, rounds, baseWeights, rng);
+    orderRounds(ctx, rounds, baseWeights);
 
-/** 少重复贪心起点：先按「搭档次数最少」组队，再按「对手次数最少」配场 */
-function greedyRepeatInit(ids: number[], teamSize: number, st: State, rng: () => number): number[] {
-  const pool = shuffle(ids, rng);
-  let teams: number[][];
-  if (teamSize === 1) teams = pool.map((id) => [id]);
-  else {
-    teams = [];
-    const remaining = [...pool];
-    while (remaining.length >= 2) {
-      const x = remaining.shift()!;
-      let bestIdx = 0;
-      let bestScore = Infinity;
-      for (let i = 0; i < remaining.length; i++) {
-        const score = st.partnerCount.get(pairKey(x, remaining[i])) ?? 0;
-        if (score < bestScore) {
-          bestScore = score;
-          bestIdx = i;
-        }
-      }
-      teams.push([x, remaining.splice(bestIdx, 1)[0]]);
+    const evalRes = evaluateRounds(ctx, rounds, baseWeights);
+    if (!bestEval || isBetterEval(evalRes, bestEval, qualityOff, ctx.N, ctx.R, ctx.activeSlots, ctx.mode, ctx.teamSize)) {
+      bestEval = evalRes;
+      bestRounds = rounds;
     }
   }
-  const used = new Array(teams.length).fill(false);
-  const slots: number[] = [];
-  for (let i = 0; i < teams.length; i++) {
-    if (used[i]) continue;
-    used[i] = true;
-    let bestJ = -1;
-    let bestScore = Infinity;
-    for (let j = i + 1; j < teams.length; j++) {
-      if (used[j]) continue;
-      let score = 0;
-      for (const a of teams[i]) for (const b of teams[j]) score += st.opponentCount.get(pairKey(a, b)) ?? 0;
-      if (score < bestScore) {
-        bestScore = score;
-        bestJ = j;
-      }
-    }
-    if (bestJ === -1) break;
-    used[bestJ] = true;
-    slots.push(...teams[i], ...teams[bestJ]);
-  }
-  return slots;
-}
 
-function makeMatch(courtNo: number, aIds: number[], bIds: number[], weightOf: Map<number, number>): EngineMatch {
-  const strengthA = aIds.reduce((s, id) => s + (weightOf.get(id) ?? 0), 0);
-  const strengthB = bIds.reduce((s, id) => s + (weightOf.get(id) ?? 0), 0);
+  const finalRounds: EngineRound[] = (bestRounds ?? []).map((r, rIdx) => ({
+    index: startRoundIndex + rIdx,
+    matches: r.matches.map((m, cIdx) => {
+      const aIds = m.teamA.map((idx) => ctx.extIds[idx]);
+      const bIds = m.teamB.map((idx) => ctx.extIds[idx]);
+      const sA = effectiveTeamStrength(
+        m.teamA.map((idx) => ctx.weights[idx]),
+        ctx.teamSize === 1,
+      );
+      const sB = effectiveTeamStrength(
+        m.teamB.map((idx) => ctx.weights[idx]),
+        ctx.teamSize === 1,
+      );
+      return {
+        courtNo: cIdx + 1,
+        teamA: { ids: aIds, strength: sA },
+        teamB: { ids: bIds, strength: sB },
+        strengthGap: round1(Math.abs(sA - sB)),
+      };
+    }),
+    byes: r.byes.map((idx) => ctx.extIds[idx]),
+  }));
+
   return {
-    courtNo,
-    teamA: { ids: aIds, strength: strengthA },
-    teamB: { ids: bIds, strength: strengthB },
-    strengthGap: Math.abs(strengthA - strengthB),
+    rounds: finalRounds,
+    metrics: bestEval!.metrics,
   };
 }
 
-// ============ 指标（从最终赛程重算，不依赖生成过程）============
-function computeMetrics(
-  players: EnginePlayer[],
-  settings: EngineSettings,
-  rounds: EngineRound[],
-  byeCount: number,
-  teamSize: number,
-): EngineMetrics {
-  const genderOf = new Map<number, Gender>(players.map((p) => [p.id, p.gender]));
-  const wantMixed = teamSize === 2 && !!settings.mixedDoubles;
-  const st = newState(players);
-  let maxStreak = 0;
-  let mixedViolations = 0;
-  let gapSum = 0;
-  let totalMatches = 0;
-  for (const r of rounds) {
-    record(st, r.matches, r.byes);
-    for (const s of st.streak.values()) maxStreak = Math.max(maxStreak, s);
-    for (const m of r.matches) {
-      totalMatches++;
-      gapSum += m.strengthGap;
-      if (wantMixed) {
-        if (m.teamA.ids.length === 2 && sameKnownGender(m.teamA.ids[0], m.teamA.ids[1], genderOf)) mixedViolations++;
-        if (m.teamB.ids.length === 2 && sameKnownGender(m.teamB.ids[0], m.teamB.ids[1], genderOf)) mixedViolations++;
-      }
-    }
-  }
-  const apps = [...st.appearances.values()];
-  const repeats = (m: Map<unknown, number>) => [...m.values()].reduce((s, v) => s + Math.max(0, v - 1), 0);
-  const maxOf = (m: Map<unknown, number>) => (m.size ? Math.max(...m.values()) : 0);
-  return {
-    totalMatches,
-    rounds: settings.rounds,
-    appearancesMin: apps.length ? Math.min(...apps) : 0,
-    appearancesMax: apps.length ? Math.max(...apps) : 0,
-    byePerRound: byeCount,
-    repeatPartnerPairs: repeats(st.partnerCount),
-    repeatOpponentPairs: repeats(st.opponentCount),
-    mixedViolations,
-    maxConsecutivePlays: maxStreak,
-    sameMatchupRepeats: repeats(st.matchupCount),
-    maxPartnerCount: maxOf(st.partnerCount),
-    maxOpponentCount: maxOf(st.opponentCount),
-    avgStrengthGap: totalMatches ? Math.round((gapSum / totalMatches) * 100) / 100 : 0,
-  };
+export function generateSchedule(
+  inputPlayers: EnginePlayer[],
+  inputSettings: EngineSettings,
+  tuning?: EngineTuning,
+): EngineSchedule {
+  return generateNextRounds(inputPlayers, inputSettings, undefined, 1, tuning);
 }

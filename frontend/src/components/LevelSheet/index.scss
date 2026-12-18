@@ -116,15 +116,15 @@
     gap: 6px;
   }
   &__default {
-    font-size: 9px;
-    color: var(--c-primary);
+    font-size: 12px;
+    color: var(--c-primary-text);
     background: var(--c-success-bg);
-    padding: 1px 6px;
-    border-radius: 5px;
+    padding: 2px 7px;
+    border-radius: 6px;
   }
   &__desc {
-    font-size: 10px;
-    color: var(--c-text-4);
+    font-size: 12px;
+    color: var(--c-text-3);
   }
   &__radio {
     width: 19px;

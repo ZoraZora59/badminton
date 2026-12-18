@@ -1,11 +1,12 @@
-import { useState, useCallback } from 'react';
-import { View, Text, Input, Button, ScrollView } from '@tarojs/components';
-import Taro, { useDidShow, useShareAppMessage } from '@tarojs/taro';
+import { useState, useCallback, useRef, useEffect } from 'react';
+import { View, Text, Input, Button, ScrollView, Form } from '@tarojs/components';
+import Taro, { useDidShow, useDidHide, useShareAppMessage } from '@tarojs/taro';
 import { Gender, SkillLevel, DEFAULT_LEVEL, levelLabel, type UserVM } from '@badminton/shared';
 import { api } from '../../services/endpoints';
 import { ensureLogin } from '../../services/auth';
 import { useUser, setUser } from '../../store/user';
 import { toastError } from '../../services/api';
+import { useNavMetrics } from '../../hooks/useNavMetrics';
 import { Avatar, LevelSheet } from '../../components';
 import './index.scss';
 
@@ -17,14 +18,15 @@ const GENDERS: { key: Gender; label: string }[] = [
 
 export default function Me() {
   const user = useUser();
+  const nav = useNavMetrics();
   const [nickname, setNickname] = useState('');
   const [avatarUrl, setAvatarUrl] = useState('');
   const [gender, setGender] = useState<Gender>(Gender.UNKNOWN);
   const [level, setLevel] = useState<SkillLevel>(DEFAULT_LEVEL);
   const [sheet, setSheet] = useState(false);
   const [saving, setSaving] = useState(false);
+  const dirtyRef = useRef(false);
 
-  // 用最新资料预填表单（进入页 / 返回页都会拉一次）
   const fill = useCallback((u: UserVM) => {
     setNickname(u.nickname || '');
     setAvatarUrl(u.avatarUrl || '');
@@ -37,7 +39,10 @@ export default function Me() {
       await ensureLogin();
       const me = await api.getMe();
       setUser(me);
-      fill(me);
+      // 用户未动过表单（含选完头像触发 onShow 返回）时才回填服务端数据
+      if (!dirtyRef.current) {
+        fill(me);
+      }
     } catch (e) {
       toastError(e);
     }
@@ -47,15 +52,28 @@ export default function Me() {
     load();
   });
 
-  // 「我的」转发即邀请：落到首页约球入口（个人设置页不挂朋友圈）
+  useDidHide(() => {
+    Taro.eventCenter.trigger('tabbar:hidden', false);
+  });
+
+  useEffect(() => {
+    Taro.eventCenter.trigger('tabbar:hidden', sheet);
+  }, [sheet]);
+
+  useEffect(() => {
+    return () => {
+      Taro.eventCenter.trigger('tabbar:hidden', false);
+    };
+  }, []);
+
   useShareAppMessage(() => ({
     title: '羽毛球小助手｜建局、报名、计分一条龙，一起来约球',
     path: '/pages/home/index',
   }));
 
-  const save = async () => {
+  const save = async (submittedNick?: string) => {
     if (saving) return;
-    const nick = nickname.trim();
+    const nick = (submittedNick ?? nickname).trim();
     if (!nick) {
       Taro.showToast({ title: '请填写昵称', icon: 'none' });
       return;
@@ -69,6 +87,7 @@ export default function Me() {
         defaultLevel: level,
       });
       setUser(updated);
+      dirtyRef.current = false;
       fill(updated);
       Taro.showToast({ title: '已保存', icon: 'success' });
     } catch (e) {
@@ -78,17 +97,24 @@ export default function Me() {
     }
   };
 
-  // 微信「头像填写」：chooseAvatar 给临时路径 → 压缩 → 读 base64 data URL（参考 camping，避免上传/静态/域名白名单）
+  const handleFormSubmit = (e: { detail?: { value?: { nickname?: string } } }) => {
+    const formNick = typeof e?.detail?.value?.nickname === 'string' ? e.detail.value.nickname : nickname;
+    if (formNick !== nickname) setNickname(formNick);
+    void save(formNick);
+  };
+
   const onChooseAvatar = async (e: { detail: { avatarUrl: string } }) => {
     const tmp = e.detail?.avatarUrl;
     if (!tmp) return;
     try {
       const { tempFilePath } = await Taro.compressImage({ src: tmp, quality: 60 });
       const b64 = Taro.getFileSystemManager().readFileSync(tempFilePath, 'base64') as string;
+      dirtyRef.current = true;
       setAvatarUrl(`data:image/jpeg;base64,${b64}`);
     } catch {
       try {
         const b64 = Taro.getFileSystemManager().readFileSync(tmp, 'base64') as string;
+        dirtyRef.current = true;
         setAvatarUrl(`data:image/png;base64,${b64}`);
       } catch {
         Taro.showToast({ title: '头像读取失败', icon: 'none' });
@@ -120,9 +146,9 @@ export default function Me() {
 
   return (
     <View className="me">
-      {/* 绿色 Hero：当前头像 + 昵称 + 水平徽标 */}
+      {/* 绿色 Hero */}
       <View className="me__header">
-        <View className="me__statusbar" />
+        <View className="me__statusbar" style={{ height: `${nav.statusBarHeight}px` }} />
         <View className="me__deco" />
         <View className="me__hero">
           <Avatar name={headName} src={avatarUrl} size={58} ring />
@@ -137,95 +163,106 @@ export default function Me() {
 
       <ScrollView scrollY className="me__body">
         <View className="me__inner">
-        {/* 资料卡 */}
-        <View className="card me__card">
-          {/* 头像（微信 chooseAvatar） */}
-          <View className="row row--avatar">
-            <Text className="row__label">头像</Text>
-            <Button className="me__avatar-btn" openType="chooseAvatar" onChooseAvatar={onChooseAvatar}>
-              <Avatar name={headName} src={avatarUrl} size={48} />
-              <View className="me__avatar-cam">
-                <View className="me__cam-icon" />
+          {/* 资料卡（包进 Form 支持 type=nickname 原生建议昵称提交） */}
+          <Form onSubmit={handleFormSubmit}>
+            <View className="card me__card">
+              <View className="row row--avatar">
+                <Text className="row__label">头像</Text>
+                <Button className="me__avatar-btn" openType="chooseAvatar" onChooseAvatar={onChooseAvatar}>
+                  <Avatar name={headName} src={avatarUrl} size={48} />
+                  <View className="me__avatar-cam">
+                    <View className="me__cam-icon" />
+                  </View>
+                </Button>
               </View>
-            </Button>
-          </View>
 
-          <View className="row__sep" />
+              <View className="row__sep" />
 
-          {/* 昵称（微信 nickname 填充） */}
-          <View className="row">
-            <Text className="row__label">昵称</Text>
-            <Input
-              className="me__nick-input"
-              type="nickname"
-              value={nickname}
-              placeholder="点此使用微信昵称"
-              placeholderClass="me__ph"
-              maxlength={20}
-              onInput={(e) => setNickname(e.detail.value)}
-              onBlur={(e) => setNickname(e.detail.value)}
-            />
-          </View>
+              <View className="row">
+                <Text className="row__label">昵称</Text>
+                <Input
+                  className="me__nick-input"
+                  name="nickname"
+                  type="nickname"
+                  value={nickname}
+                  placeholder="点此使用微信昵称"
+                  placeholderClass="me__ph"
+                  maxlength={20}
+                  onInput={(e) => {
+                    dirtyRef.current = true;
+                    setNickname(e.detail.value);
+                  }}
+                  onBlur={(e) => {
+                    if (e.detail.value !== nickname) {
+                      dirtyRef.current = true;
+                      setNickname(e.detail.value);
+                    }
+                  }}
+                />
+              </View>
 
-          {/* 性别 分段 */}
-          <View className="field me__field">
-            <Text className="field__label">性别</Text>
-            <View className="seg">
-              {GENDERS.map((g) => (
-                <View
-                  key={g.key}
-                  className={`seg__item ${gender === g.key ? 'seg__item--on' : ''}`}
-                  onClick={() => setGender(g.key)}
-                >
-                  {g.label}
+              <View className="field me__field">
+                <Text className="field__label">性别</Text>
+                <View className="seg">
+                  {GENDERS.map((g) => (
+                    <View
+                      key={g.key}
+                      className={`seg__item ${gender === g.key ? 'seg__item--on' : ''}`}
+                      onClick={() => {
+                        dirtyRef.current = true;
+                        setGender(g.key);
+                      }}
+                    >
+                      {g.label}
+                    </View>
+                  ))}
                 </View>
-              ))}
-            </View>
-          </View>
-
-          {/* 默认水平 → LevelSheet */}
-          <View className="field me__field">
-            <Text className="field__label">水平</Text>
-            <View className="me__level" onClick={() => setSheet(true)}>
-              <View className="me__level-left">
-                <View className="me__level-badge num">{level}</View>
-                <Text className="me__level-txt">{levelLabel(level)}</Text>
               </View>
-              <Text className="me__level-arrow">›</Text>
+
+              <View className="field me__field">
+                <Text className="field__label">水平</Text>
+                <View className="me__level" onClick={() => setSheet(true)}>
+                  <View className="me__level-left">
+                    <View className="me__level-badge num">{level}</View>
+                    <Text className="me__level-txt">{levelLabel(level)}</Text>
+                  </View>
+                  <Text className="me__level-arrow">›</Text>
+                </View>
+              </View>
+
+              <Button
+                formType="submit"
+                disabled={saving}
+                className={`me__save ${saving ? 'me__save--disabled' : ''}`}
+              >
+                {saving ? '保存中…' : '保存'}
+              </Button>
+            </View>
+          </Form>
+
+          {/* 列表项 */}
+          <View className="card me__list">
+            <View className="li" onClick={goMySignups}>
+              <View className="li__ico li__ico--signup" />
+              <Text className="li__txt">我的报名</Text>
+              <Text className="li__arrow">›</Text>
+            </View>
+            <View className="li__sep" />
+            <View className="li" onClick={showHelp}>
+              <View className="li__ico li__ico--help" />
+              <Text className="li__txt">帮助</Text>
+              <Text className="li__arrow">›</Text>
+            </View>
+            <View className="li__sep" />
+            <View className="li" onClick={showAbout}>
+              <View className="li__ico li__ico--about" />
+              <Text className="li__txt">关于</Text>
+              <Text className="li__arrow">›</Text>
             </View>
           </View>
 
-          <View
-            className={`me__save ${saving ? 'me__save--disabled' : ''}`}
-            onClick={save}
-          >
-            {saving ? '保存中…' : '保存'}
-          </View>
-        </View>
-
-        {/* 列表项 */}
-        <View className="card me__list">
-          <View className="li" onClick={goMySignups}>
-            <View className="li__ico li__ico--signup" />
-            <Text className="li__txt">我的报名</Text>
-            <Text className="li__arrow">›</Text>
-          </View>
-          <View className="li__sep" />
-          <View className="li" onClick={showHelp}>
-            <View className="li__ico li__ico--help" />
-            <Text className="li__txt">帮助</Text>
-            <Text className="li__arrow">›</Text>
-          </View>
-          <View className="li__sep" />
-          <View className="li" onClick={showAbout}>
-            <View className="li__ico li__ico--about" />
-            <Text className="li__txt">关于</Text>
-            <Text className="li__arrow">›</Text>
-          </View>
-        </View>
-
-        <Text className="me__hint">头像与昵称使用微信授权，仅保存到「羽毛球小助手」用于组局展示。</Text>
-        <View className="me__pad" />
+          <Text className="me__hint">头像与昵称使用微信授权，仅保存到「羽毛球小助手」用于组局展示。</Text>
+          <View className="me__pad" />
         </View>
       </ScrollView>
 
@@ -234,6 +271,7 @@ export default function Me() {
         value={level}
         title="选择水平"
         onConfirm={(lv) => {
+          dirtyRef.current = true;
           setLevel(lv);
           setSheet(false);
         }}

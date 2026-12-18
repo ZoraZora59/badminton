@@ -76,16 +76,18 @@ ssh aliyun 'cd /www/wwwroot/badminton/backend && node scripts/prisma.mjs db push
 #   先查 information_schema 判存在（保证幂等），不存在再执行，例如：
 #   ALTER TABLE `Participant` ADD COLUMN `broughtBySignupId` INT NULL;
 #   CREATE INDEX `Participant_broughtBySignupId_idx` ON `Participant`(`broughtBySignupId`);
+#   （#10 新增完赛时间字段）
+#   ALTER TABLE `Match` ADD COLUMN `finishedAt` DATETIME(3) NULL;
 ```
 
-迁完再走「更新重新部署」。**收尾验证**：`/api/health` 返回 200；再用 Prisma 实查一次新列（`participant.findFirst({ select: { 新列: true } })`）不报错，确认生成的 client 与线上库已对齐。
+迁完再走「更新重新部署」。**收尾验证**：`/api/health` 返回 200；再用 Prisma 实查一次新列（`match.findFirst({ select: { finishedAt: true } })`）不报错，确认生成的 client 与线上库已对齐。
 
 ## 小程序上线（待你在微信后台放行后一键完成）
 
-**已上传**：`node ci/upload.cjs` 已成功上传「开发版 0.1.0」到微信（IP 白名单已由用户关闭）。代码已指向线上 API。重新构建+上传：
+**当前本地版本基准**：`frontend/ci/version.json` 记录最近上传版本号为 `0.1.34`（IP 白名单已由用户关闭）。代码已指向线上 API。重新构建+上传（自动递增 patch 版本，或显式传版本号）：
 
 ```bash
-cd frontend && pnpm build:weapp && node ci/upload.cjs 0.1.0 "羽毛球小助手 v0.1"
+cd frontend && pnpm build:weapp && node ci/upload.cjs
 ```
 
 > 注意：`@badminton/shared` 编译目标设为 **ES2017**，避免 `??`/`?.` 进入小程序包导致 WeChat 校验报「Unexpected token ?」；CI 上传 `setting.es6/es7=true` 兜底转译。

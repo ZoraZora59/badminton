@@ -1,4 +1,4 @@
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
 import { View, Text } from '@tarojs/components';
 import Taro, { useRouter, useDidShow } from '@tarojs/taro';
 import {
@@ -36,6 +36,7 @@ export default function Checkin() {
   const [draft, setDraft] = useState<Record<number, Draft>>({});
   const [submitting, setSubmitting] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const dirtyRef = useRef(false);
   // 本次会话里局长手动改过本场水平的 signupId：服务端 perGameLevel 仍为空，但不该再当作「默认值」提示
   const [levelTouched, setLevelTouched] = useState<Record<number, boolean>>({});
 
@@ -53,12 +54,24 @@ export default function Checkin() {
       setActivity(act);
       setSignups(checkin.signups);
       setGuests(checkin.guests);
-      // 用服务端值初始化本地草稿（perGameLevel 缺省回落到报名人默认水平）
-      const next: Record<number, Draft> = {};
-      checkin.signups.forEach((s) => {
-        next[s.id] = { checkedIn: s.checkedIn, level: s.perGameLevel ?? s.user.defaultLevel ?? DEFAULT_LEVEL };
-      });
-      setDraft(next);
+      // 仅首次加载或用户尚未修改本地勾选/水平时同步服务端草稿，避免切后台或选完头像/弹层回来覆写编辑
+      if (!dirtyRef.current) {
+        const next: Record<number, Draft> = {};
+        checkin.signups.forEach((s) => {
+          next[s.id] = { checkedIn: s.checkedIn, level: s.perGameLevel ?? s.user.defaultLevel ?? DEFAULT_LEVEL };
+        });
+        setDraft(next);
+      } else {
+        setDraft((prev) => {
+          const next = { ...prev };
+          checkin.signups.forEach((s) => {
+            if (!next[s.id]) {
+              next[s.id] = { checkedIn: s.checkedIn, level: s.perGameLevel ?? s.user.defaultLevel ?? DEFAULT_LEVEL };
+            }
+          });
+          return next;
+        });
+      }
     } catch (e) {
       toastError(e);
     } finally {
@@ -87,6 +100,7 @@ export default function Checkin() {
   const defaultLevelCount = roster.filter(isDefaultLevel).length;
 
   const toggle = (signupId: number) => {
+    dirtyRef.current = true;
     setDraft((d) => {
       const cur = d[signupId];
       if (!cur) return d;
@@ -95,6 +109,7 @@ export default function Checkin() {
   };
 
   const toggleAll = () => {
+    dirtyRef.current = true;
     const target = !allChecked;
     setDraft((d) => {
       const next = { ...d };
@@ -107,13 +122,12 @@ export default function Checkin() {
 
   const setLevel = (level: SkillLevel) => {
     if (sheetFor == null) return;
-    // 草稿里没有这行 = 这次选择根本存不下来，那 touched 也不能置位：
-    // 否则行上的「默认」小标消失了，confirm 时却没有值可回传，等于把「已确认」写在脸上却没存。
     const cur = draft[sheetFor];
     if (!cur) {
       setSheetFor(null);
       return;
     }
+    dirtyRef.current = true;
     setDraft((d) => ({ ...d, [sheetFor]: { ...cur, level } }));
     setLevelTouched((t) => ({ ...t, [sheetFor]: true }));
     setSheetFor(null);
@@ -168,15 +182,22 @@ export default function Checkin() {
     try {
       const updated = await api.promote(id, signupId);
       setSignups(updated);
-      // 新晋正选默认勾选实到，沿用其默认水平
+      dirtyRef.current = true;
+      // 新晋正选强制勾选实到（覆盖草稿中原先可能是 checkedIn: false 的候补占位）
       setDraft((d) => {
         const next = { ...d };
         updated.forEach((s) => {
-          if (!next[s.id]) next[s.id] = { checkedIn: true, level: s.perGameLevel ?? s.user.defaultLevel ?? DEFAULT_LEVEL };
+          const prev = next[s.id];
+          const lv = prev?.level ?? s.perGameLevel ?? s.user.defaultLevel ?? DEFAULT_LEVEL;
+          if (s.id === signupId) {
+            next[s.id] = { level: lv, checkedIn: true };
+          } else if (!prev) {
+            next[s.id] = { level: lv, checkedIn: s.checkedIn };
+          }
         });
         return next;
       });
-      Taro.showToast({ title: '已补位', icon: 'success' });
+      Taro.showToast({ title: '已补位并勾选实到', icon: 'success' });
     } catch (e) {
       toastError(e);
     }
@@ -206,6 +227,7 @@ export default function Checkin() {
           };
         }),
       });
+      dirtyRef.current = false;
       Taro.navigateTo({ url: `/pages/grouping/index?id=${id}` });
     } catch (e) {
       toastError(e);
@@ -223,29 +245,34 @@ export default function Checkin() {
 
     return (
       <View key={s.id} className={`ck-row ${isLeave ? 'ck-row--off' : ''}`}>
-        {isLeave ? (
-          <View className="ck-row__box" />
-        ) : (
-          <View className={`ck-row__box ${checked ? 'ck-row__box--on' : ''}`} onClick={() => toggle(s.id)}>
-            {checked ? (
-              <Text className="ck-row__tick">✓</Text>
-            ) : null}
+        <View className="ck-row__tap" onClick={() => !isLeave && toggle(s.id)}>
+          {isLeave ? (
+            <View className="ck-row__box" />
+          ) : (
+            <View className={`ck-row__box ${checked ? 'ck-row__box--on' : ''}`}>
+              {checked ? (
+                <Text className="ck-row__tick">✓</Text>
+              ) : null}
+            </View>
+          )}
+          <Avatar name={s.user.nickname} src={s.user.avatarUrl} size={34} />
+          <View className="ck-row__info">
+            <View className="ck-row__nameline">
+              <Text className="ck-row__name">{s.user.nickname}</Text>
+              {s.plusOne > 0 ? <Tag text={`带${s.plusOne}人`} tone="accent" /> : null}
+            </View>
+            {isHost ? <Text className="ck-row__sub">局长</Text> : null}
           </View>
-        )}
-        <Avatar name={s.user.nickname} src={s.user.avatarUrl} size={34} />
-        <View className="ck-row__info">
-          <View className="ck-row__nameline">
-            <Text className="ck-row__name">{s.user.nickname}</Text>
-            {s.plusOne > 0 ? <Tag text={`带${s.plusOne}人`} tone="accent" /> : null}
-          </View>
-          {isHost ? <Text className="ck-row__sub">局长</Text> : null}
         </View>
         {isLeave ? (
           <Tag text="请假" tone="warn" />
         ) : (
           <View
             className={`ck-row__lv ${guessed ? 'ck-row__lv--guess' : ''}`}
-            onClick={() => setSheetFor(s.id)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSheetFor(s.id);
+            }}
           >
             {levelLabel(level)}
             {guessed ? <Text className="ck-row__lv-def">默认</Text> : null}
@@ -321,7 +348,7 @@ export default function Checkin() {
 
   if (!loaded) {
     return (
-      <PageFrame title="签到 · 确定参赛" activeTab="home">
+      <PageFrame title="签到 · 确定参赛">
         <View className="ck__loading">
           <Empty text="加载中…" />
         </View>
@@ -332,7 +359,6 @@ export default function Checkin() {
   return (
     <PageFrame
       title="签到 · 确定参赛"
-      activeTab="home"
       footer={footerNode}
       overlay={overlayNode}
     >

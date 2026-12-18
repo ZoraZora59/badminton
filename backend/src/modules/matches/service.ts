@@ -1,8 +1,96 @@
+import { createHash } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
-import type { BoardVM, MatchVM, SummaryVM, TodayRankRowVM } from '@badminton/shared';
-import { ActivityStatus, GroupMode, MatchStatus, PlayType, Team } from '@badminton/shared';
+import type { BoardVersionVM, BoardVM, MatchVM, SummaryVM, TodayRankRowVM } from '@badminton/shared';
+import { ActivityStatus, GroupMode, MatchStatus, PlayType, RotationKind, Team } from '@badminton/shared';
 import { Errors } from '../../lib/errors';
 import { matchInclude, roundInclude, toMatchVM, toRoundVM } from './mapper';
+
+function hashBoardState(
+  status: string,
+  updatedAt: Date,
+  rounds: Array<{
+    id: number;
+    index: number;
+    status: string;
+    byeJson: unknown;
+    matches: Array<{
+      id: number;
+      status: string;
+      scoreA: number | null;
+      scoreB: number | null;
+      updatedAt: Date;
+      players?: Array<{ participantId: number; team: string }>;
+    }>;
+  }>,
+): string {
+  const canonical = {
+    status,
+    updatedAt: updatedAt.toISOString(),
+    rounds: rounds.map((r) => ({
+      id: r.id,
+      index: r.index,
+      status: r.status,
+      byes: Array.isArray(r.byeJson) ? r.byeJson : [],
+      matches: r.matches.map((m) => ({
+        id: m.id,
+        status: m.status,
+        scoreA: m.scoreA,
+        scoreB: m.scoreB,
+        updatedAt: m.updatedAt.toISOString(),
+        players: [...(m.players ?? [])]
+          .sort((a, b) => a.participantId - b.participantId)
+          .map((p) => `${p.participantId}:${p.team}`),
+      })),
+    })),
+  };
+  return createHash('sha1').update(JSON.stringify(canonical)).digest('hex').slice(0, 12);
+}
+
+/** 轻量看板版本号（< 200 B），供 12 秒轮询比对，仅在 version 变更时再拉全量 getBoard */
+export async function getBoardVersion(prisma: PrismaClient, activityId: number): Promise<BoardVersionVM> {
+  const activity = await prisma.activity.findUnique({
+    where: { id: activityId },
+    select: { id: true, status: true, updatedAt: true },
+  });
+  if (!activity) throw Errors.notFound('活动不存在');
+
+  const rounds = await prisma.round.findMany({
+    where: { activityId },
+    orderBy: { index: 'asc' },
+    select: {
+      id: true,
+      index: true,
+      status: true,
+      byeJson: true,
+      matches: {
+        orderBy: { courtNo: 'asc' },
+        select: {
+          id: true,
+          status: true,
+          scoreA: true,
+          scoreB: true,
+          updatedAt: true,
+          players: {
+            orderBy: { id: 'asc' },
+            select: { participantId: true, team: true },
+          },
+        },
+      },
+    },
+  });
+
+  const firstUnfinished = rounds.find((r) => r.matches.some((m) => m.status !== MatchStatus.FINISHED));
+  const currentRound = firstUnfinished?.index ?? (rounds.length ? rounds[rounds.length - 1].index : 0);
+  const version = hashBoardState(activity.status, activity.updatedAt, rounds);
+
+  return {
+    activityId,
+    status: activity.status as ActivityStatus,
+    currentRound,
+    totalRounds: rounds.length,
+    version,
+  };
+}
 
 /** 对阵看板 */
 export async function getBoard(prisma: PrismaClient, activityId: number): Promise<BoardVM> {
@@ -16,6 +104,9 @@ export async function getBoard(prisma: PrismaClient, activityId: number): Promis
   const roundVMs = rounds.map(toRoundVM);
   const firstUnfinished = roundVMs.find((r) => r.matches.some((m) => m.status !== MatchStatus.FINISHED));
   const currentRound = firstUnfinished?.index ?? (roundVMs.length ? roundVMs[roundVMs.length - 1].index : 0);
+  const version = hashBoardState(activity.status, activity.updatedAt, rounds);
+  const mode = (rounds[0]?.mode as GroupMode | undefined) ?? (activity.defaultMode as GroupMode);
+  const rotation = (rounds[0]?.rotation as RotationKind | null | undefined) ?? undefined;
   return {
     activityId,
     status: activity.status as ActivityStatus,
@@ -27,6 +118,10 @@ export async function getBoard(prisma: PrismaClient, activityId: number): Promis
     // 球馆真实场地号透传给看板：引擎里的 courtNo 恒为 1..N，展示层用 courtLabel() 翻成「5 号场」
     courtLabels: activity.courtLabels ?? null,
     rounds: roundVMs,
+    version,
+    mode,
+    rotation,
+    mixedDoubles: activity.mixedDoubles,
   };
 }
 
@@ -72,7 +167,13 @@ export async function scoreMatch(
   const winner = scoreA > scoreB ? Team.A : Team.B;
   await prisma.match.update({
     where: { id: matchId },
-    data: { scoreA, scoreB, winner, status: MatchStatus.FINISHED },
+    data: {
+      scoreA,
+      scoreB,
+      winner,
+      status: MatchStatus.FINISHED,
+      finishedAt: match.finishedAt ?? new Date(),
+    },
   });
 
   // 本轮全部结束 → 轮次标记结束
@@ -82,7 +183,7 @@ export async function scoreMatch(
   }
 
   const updated = await prisma.match.findUnique({ where: { id: matchId }, include: matchInclude });
-  return toMatchVM(updated!, match.round.index);
+  return toMatchVM(updated!, match.round.index, match.round.playType as PlayType);
 }
 
 /**
@@ -542,19 +643,61 @@ export async function getSummary(prisma: PrismaClient, activityId: number): Prom
     }
   }
 
-  const rows = [...map.values()].sort((a, b) => {
-    if (mode === GroupMode.BALANCED) {
-      if (b.wins !== a.wins) return b.wins - a.wins;
-      return b.pointDiff - a.pointDiff;
-    }
-    if (b.points !== a.points) return b.points - a.points;
-    return b.pointDiff - a.pointDiff;
-  });
+  const rank = rankSummaryRows(mode, [...map.values()]);
 
-  const rank: TodayRankRowVM[] = rows.map((a, i) => {
+  return { activityId, mode, mvp: rank[0] ?? null, rank };
+}
+
+export interface RawSummaryAcc {
+  participantId: number;
+  userId: number | null;
+  displayName: string;
+  avatarUrl: string | null;
+  points: number;
+  wins: number;
+  losses: number;
+  pointDiff: number;
+}
+
+/**
+ * 今日榜统一排序与并列名次（竞赛排名 1, 1, 3）：
+ * - BALANCED：胜场 desc -> 胜率 desc -> 场均净胜分 desc -> 总净胜分 desc
+ * - ROTATION：场均得分 desc -> 场均净胜分 desc -> 胜场 desc -> 总得分 desc
+ *   （避免多轮空少打 1 场的全胜球友被「打满但全输 19:21」挤在后面）
+ */
+export function rankSummaryRows(mode: GroupMode, accs: RawSummaryAcc[]): TodayRankRowVM[] {
+  const enriched = accs.map((a) => {
     const games = a.wins + a.losses;
     return {
-      rank: i + 1,
+      ...a,
+      games,
+      winRate: games ? Math.round((a.wins / games) * 100) / 100 : 0,
+      avgPoints: games ? Math.round((a.points / games) * 100) / 100 : 0,
+      avgPointDiff: games ? Math.round((a.pointDiff / games) * 100) / 100 : 0,
+    };
+  });
+
+  const cmp = (a: (typeof enriched)[number], b: (typeof enriched)[number]): number => {
+    if (mode === GroupMode.BALANCED) {
+      if (b.wins !== a.wins) return b.wins - a.wins;
+      if (b.winRate !== a.winRate) return b.winRate - a.winRate;
+      if (b.avgPointDiff !== a.avgPointDiff) return b.avgPointDiff - a.avgPointDiff;
+      return b.pointDiff - a.pointDiff;
+    }
+    if (b.avgPoints !== a.avgPoints) return b.avgPoints - a.avgPoints;
+    if (b.avgPointDiff !== a.avgPointDiff) return b.avgPointDiff - a.avgPointDiff;
+    if (b.wins !== a.wins) return b.wins - a.wins;
+    return b.points - a.points;
+  };
+
+  enriched.sort((a, b) => cmp(a, b) || a.participantId - b.participantId);
+
+  let prevRank = 1;
+  return enriched.map((a, i) => {
+    const rank = i === 0 ? 1 : cmp(enriched[i - 1], a) === 0 ? prevRank : i + 1;
+    prevRank = rank;
+    return {
+      rank,
       participantId: a.participantId,
       userId: a.userId,
       displayName: a.displayName,
@@ -563,11 +706,12 @@ export async function getSummary(prisma: PrismaClient, activityId: number): Prom
       wins: a.wins,
       losses: a.losses,
       pointDiff: a.pointDiff,
-      winRate: games ? Math.round((a.wins / games) * 100) / 100 : 0,
+      winRate: a.winRate,
+      games: a.games,
+      avgPoints: a.avgPoints,
+      avgPointDiff: a.avgPointDiff,
     };
   });
-
-  return { activityId, mode, mvp: rank[0] ?? null, rank };
 }
 
 /** 结束活动（收尾） */

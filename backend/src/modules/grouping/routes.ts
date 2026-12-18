@@ -3,13 +3,19 @@ import { z } from 'zod';
 import { GroupMode, PlayType, RotationKind } from '@badminton/shared';
 import { ok } from '../../lib/response';
 import { currentUserId } from '../../plugins/auth';
-import { Errors } from '../../lib/errors';
-import { confirmGrouping, previewGrouping } from './service';
+import {
+  appendNextRounds,
+  confirmGrouping,
+  previewGrouping,
+  replanRemainingRounds,
+} from './service';
 
 const IdParam = z.object({ id: z.coerce.number().int().positive() });
+const BalanceStyleSchema = z.enum(['TIERED', 'MIXED_ALL']).optional();
+const LockedPairsSchema = z.array(z.tuple([z.number().int().positive(), z.number().int().positive()])).max(50).optional();
 
 const PreviewBody = z.object({
-  // 上限只防异常请求把同步计算的分组引擎拖慢（活动人数上限 100，再加临时球友也远到不了 200）
+  // 上限防异常请求把同步计算的分组引擎拖慢
   participantIds: z.array(z.number().int().positive()).min(2).max(200),
   playType: z.nativeEnum(PlayType),
   mode: z.nativeEnum(GroupMode),
@@ -17,6 +23,26 @@ const PreviewBody = z.object({
   courtCount: z.number().int().min(1).max(20),
   rounds: z.number().int().min(1).max(30),
   mixedDoubles: z.boolean().optional(),
+  balanceStyle: BalanceStyleSchema,
+  lockedPairs: LockedPairsSchema,
+  prioritizeLate: z.boolean().optional(),
+  seed: z.number().int().optional(),
+});
+
+const ReplanBody = z.object({
+  participantIds: z.array(z.number().int().positive()).min(2).max(200),
+  balanceStyle: BalanceStyleSchema,
+  lockedPairs: LockedPairsSchema,
+  prioritizeLate: z.boolean().optional(),
+  seed: z.number().int().optional(),
+});
+
+const NextRoundBody = z.object({
+  participantIds: z.array(z.number().int().positive()).min(2).max(200),
+  addRounds: z.number().int().min(1).max(10).optional(),
+  balanceStyle: BalanceStyleSchema,
+  lockedPairs: LockedPairsSchema,
+  prioritizeLate: z.boolean().optional(),
   seed: z.number().int().optional(),
 });
 
@@ -30,6 +56,9 @@ const ConfirmBody = z.object({
       courtCount: z.number().int(),
       rounds: z.number().int(),
       mixedDoubles: z.boolean().optional(),
+      balanceStyle: BalanceStyleSchema,
+      lockedPairs: LockedPairsSchema,
+      prioritizeLate: z.boolean().optional(),
       seed: z.number().int().optional(),
     }),
     rounds: z.array(
@@ -49,19 +78,12 @@ const ConfirmBody = z.object({
   }),
 });
 
-async function assertHost(app: FastifyInstance, activityId: number, userId: number) {
-  const a = await app.prisma.activity.findUnique({ where: { id: activityId } });
-  if (!a) throw Errors.notFound('活动不存在');
-  if (a.hostId !== userId) throw Errors.forbidden('仅局长可操作');
-}
-
 export default async function groupingRoutes(app: FastifyInstance) {
   app.post('/activities/:id/grouping/preview', { preHandler: app.authenticate }, async (req) => {
     const uid = currentUserId(req);
     const { id } = IdParam.parse(req.params);
-    await assertHost(app, id, uid);
     const body = PreviewBody.parse(req.body);
-    return ok(await previewGrouping(app.prisma, id, body));
+    return ok(await previewGrouping(app.prisma, id, uid, body));
   });
 
   app.post('/activities/:id/grouping/confirm', { preHandler: app.authenticate }, async (req) => {
@@ -69,5 +91,19 @@ export default async function groupingRoutes(app: FastifyInstance) {
     const { id } = IdParam.parse(req.params);
     const { schedule } = ConfirmBody.parse(req.body);
     return ok(await confirmGrouping(app.prisma, id, uid, schedule as never));
+  });
+
+  app.post('/activities/:id/grouping/replan', { preHandler: app.authenticate }, async (req) => {
+    const uid = currentUserId(req);
+    const { id } = IdParam.parse(req.params);
+    const body = ReplanBody.parse(req.body);
+    return ok(await replanRemainingRounds(app.prisma, id, uid, body));
+  });
+
+  app.post('/activities/:id/grouping/next-round', { preHandler: app.authenticate }, async (req) => {
+    const uid = currentUserId(req);
+    const { id } = IdParam.parse(req.params);
+    const body = NextRoundBody.parse(req.body);
+    return ok(await appendNextRounds(app.prisma, id, uid, body));
   });
 }

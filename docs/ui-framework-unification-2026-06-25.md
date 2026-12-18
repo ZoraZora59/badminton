@@ -24,18 +24,21 @@
 | `back` / `onBack` | 左上角返回，默认 `goBack`（无上级回主页，见 §5） |
 | `headerRight` | header 右侧操作槽 |
 | `subHeader` | 固定在 header 下、主体上方、不随主体滚动的次级头部（步骤条/轮次切换） |
-| `footer` / `footerBare` | 底部操作区，浮在 tab 栏正上方；`footerBare` 用页面背景、无白底分隔线 |
+| `footer` / `footerBare` | 底部操作区，浮在 tab 栏正上方（无 `activeTab` 时自动补 `env(safe-area-inset-bottom)`）；`footerBare` 用页面背景、无白底分隔线 |
+| `refresherEnabled` | 透传 `ScrollView` 原生下拉刷新（`board` 等长滚动页用它替代页面级 `enablePullDownRefresh`） |
 | `overlay` | 弹层/Modal，渲染在滚动区外避免被裁剪 |
-| `activeTab` | 底部常驻 tab 高亮项；不传则不渲染（交给根 tab 页的 custom-tab-bar） |
+| `activeTab` | 底部常驻 tab 高亮项；不传则不渲染（交给根 tab 页的 custom-tab-bar，或在强任务子页隐藏） |
 
 主体内部由 PageFrame 用 `<ScrollView scrollY>` 包裹，页面只写主体内容。
+
+> **2026-12-18 修订（#8 UI/UX 优化）**：四个强任务型子页（`create`、`checkin`、`grouping`、`scoring`）改为隐藏 `BottomTab`（不传 `activeTab`），由 `PageFrame` 在 `footer` 适配底部安全区，释放垂直操作空间并避免误点底栏直接切换丢弃未保存表单；同时 `PageFrame` 改为读取 `getWindowInfo` / `getMenuButtonBoundingClientRect` 动态对齐状态栏与右侧胶囊留白。
 
 ## 3. 底部 tab 架构
 
 视觉单元 `components/TabBar`（带图标 + 药丸选中态，对齐原高保真稿）被两处共用，全站一致：
 
 - **根 tab 页（home/profile/me）**：`app.config` 开 `tabBar.custom: true`，由 `src/custom-tab-bar/index.tsx` 渲染 `TabBar fixed`，高亮由路由推导，`switchTab` 切页。
-- **子页（非 tab 页）**：`PageFrame` 内联渲染 `components/BottomTab`（包装 `TabBar`，非 fixed，作为 flex 子元素），`switchTab` 跳回根 tab。
+- **子页（非 tab 页）**：`activity` / `board` / `summary` 在 `PageFrame` 内联渲染 `components/BottomTab`；四个强任务页（`create` / `checkin` / `grouping` / `scoring`）隐藏底栏、靠顶部返回键安全回退。
 
 tab 高度统一 `--tabbar-h`（`styles/tokens.scss`）。
 
@@ -43,13 +46,13 @@ tab 高度统一 `--tabbar-h`（`styles/tokens.scss`）。
 
 | 页面 | 顶部 | 主体 | 底部操作区 | 底部 tab |
 |---|---|---|---|---|
-| 活动详情 `activity` | 小 header（活动标题） | **绿色信息卡**（状态/时间/地点/玩法，下沉自原 hero）+ 报名名单 + 分享 | 局长/球友操作（`footerBare`） | BottomTab（高亮球局） |
-| 签到 `checkin` | 小 header | 签到清单 + 候补 + Guest | 确认参赛·去分组 | BottomTab |
-| 分组 `grouping` | 小 header + **步骤条 subHeader** | 5 步向导主体 | 上一步/下一步/生成/确认（随步骤） | BottomTab |
+| 活动详情 `activity` | 小 header（活动标题） | **绿色信息卡**（状态/时间/地点/玩法，下沉自原 hero）+ 三类报名头像墙 + 分享 | 局长/球友操作（`footerBare`） | BottomTab（高亮球局） |
+| 签到 `checkin` | 小 header | 签到清单 + 候补 + Guest | 确认参赛·去分组 | 隐藏（安全区 footer） |
+| 分组 `grouping` | 小 header + **步骤条 subHeader** | 2 步向导主体（配置确认 + 预览微调） | 生成赛程 / 重新生成 + 确认开打 | 隐藏（安全区 footer） |
 | 看板 `board` | 小 header + **轮次切换 subHeader** | 场地对局卡（操作在内容流） | 无固定 footer | BottomTab |
-| 计分 `scoring` | 小 header（带动态场地号） | 大字比分卡 | 改判/确认胜负（`footerBare`） | BottomTab |
-| 结算 `summary` | 小 header | 今日榜/MVP/排行 | 生成战报/结束活动 | BottomTab |
-| 发起/编辑 `create` | 小 header（动态标题） | 表单 | 提交 | BottomTab |
+| 计分 `scoring` | 小 header（带动态场地号） | 大字比分 + 直输 + 快捷 21 + `+1/-1` | 单一主按钮（确认胜负 / 确认改判，`footerBare`） | 隐藏（安全区 footer） |
+| 结算 `summary` | 小 header | 今日榜/MVP/排行 | 生成战报/结束活动（或返回主页） | BottomTab |
+| 发起/编辑 `create` | 小 header（动态标题） | 表单 | 提交 | 隐藏（安全区 footer） |
 | 首页/战绩/我的（tab 主页） | **保留绿色 hero 门面** | 各自内容 | — | custom-tab-bar |
 
 tab 主页保留 hero 门面（小程序惯例 + 信息密度），其顶部风格本就统一、底部已由 custom-tab-bar 统一。

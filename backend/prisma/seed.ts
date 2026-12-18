@@ -4,7 +4,7 @@
  * 运行：pnpm db:seed
  */
 import { PrismaClient } from '@prisma/client';
-import { GroupMode, PlayType, RotationKind, Gender, SkillLevel } from '@badminton/shared';
+import { GroupMode, PlayType, Gender, SkillLevel } from '@badminton/shared';
 import { loadConfig, resolveEnv } from '../src/config';
 import { createActivity } from '../src/modules/activities/service';
 import { signup } from '../src/modules/signups/service';
@@ -105,7 +105,7 @@ async function main() {
 
   // 分组：智能平衡 双打 2 片场地 4 轮
   const participants = await listParticipants(prisma, act.id);
-  const schedule = await previewGrouping(prisma, act.id, {
+  const schedule = await previewGrouping(prisma, act.id, hostId, {
     participantIds: participants.map((p) => p.id),
     playType: PlayType.DOUBLES,
     mode: GroupMode.BALANCED,

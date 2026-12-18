@@ -70,7 +70,7 @@ pnpm --filter @badminton/backend build
 pnpm --filter @badminton/backend test         # 全量 = test:unit + test:api
 pnpm --filter @badminton/backend test:unit    # 纯函数单测（引擎+等级映射），无需数据库，CI/pre-push 用
 pnpm --filter @badminton/backend test:api     # 接口/统计测试，需 config.local.yml + dev 库
-pnpm --filter @badminton/frontend verify:ui   # 发版前本地 UI 门禁（需微信开发者工具，详见 frontend/ci/verify-ui.sh）
+pnpm --filter @badminton/frontend verify:ui   # 本地 UI 门禁（注：DevTools 36.6.0 下因 miniprogram-automator 兼容问题已知失效，见 docs/validation.md）
 ```
 
 后端开发：
@@ -118,7 +118,7 @@ pnpm dev:frontend
 ## 验证策略
 
 - 小范围文案或文档改动：检查 Markdown 和链接即可。
-- 前端页面改动：至少跑 `typecheck`、`pnpm --filter @badminton/frontend test` 和 `build:weapp`；涉及报名签到闭环页面时再跑 `verify:ui`（微信开发者工具门禁），或真机看一遍。
+- 前端页面改动：至少跑 `typecheck`、`pnpm --filter @badminton/frontend test` 和 `build:weapp`；涉及报名签到闭环页面时优先在微信开发者工具或真机看一遍（`verify:ui` 在 DevTools 36.6.0 下已知结构性失效）。
 - 后端业务改动：至少跑 `pnpm --filter @badminton/backend test`（含 test:api，需本机 config.local.yml + dev 库；无库环境至少跑 `test:unit`）。
 - shared 类型改动：跑 `build:shared`，再跑前端 typecheck 和后端测试。
 - 分组引擎改动：必须补引擎单测，覆盖均衡、轮空、重复搭档/对手、混双等受影响规则。
@@ -132,7 +132,7 @@ pnpm dev:frontend
 
 按改动类型跑对应验证，**不允许带红推送/部署**；红了先修复再继续：
 
-- 前端页面/组件：`pnpm --filter @badminton/frontend typecheck` + `test` + `build:weapp`；涉及报名签到闭环页面改动，上传小程序前先跑 `pnpm --filter @badminton/frontend verify:ui`（console error=0 且断言全过才放行）
+- 前端页面/组件：`pnpm --filter @badminton/frontend typecheck` + `test` + `build:weapp`；涉及报名签到闭环页面改动，建议开发者工具或真机复核渲染（`verify:ui` 在 DevTools 36.6.0 已知失效，详见 `docs/validation.md`）
 - 后端业务：`pnpm --filter @badminton/backend test`
 - shared 类型：`pnpm build:shared`，再跑前端 typecheck + 后端 test
 - 分组引擎：补/跑引擎单测
@@ -155,7 +155,7 @@ pnpm dev:frontend
     && pm2 restart badminton-backend'
   ```
 
-  - ⚠️ **若本次改了 `backend/prisma/schema.prisma`（加/改列、表）**：上面的标准流程**不迁库**。必须**先**按 [`docs/deploy.md`](docs/deploy.md)「数据库结构变更」在服务器上迁 prod 库（`ssh aliyun`，用 `prisma db push --env=prod` 或服务器上的 mysql 客户端），**再**部署代码。本地 `db:push` 只改 dev 库、改不到线上；先上代码后迁库会让新查询撞上缺列、打挂线上。库口令只在服务器 `config.prod.yml`，勿写入任何入库文件。
+  - ⚠️ **若本次改了 `backend/prisma/schema.prisma`（加/改列、表）**：上面的标准流程**不迁库**。必须**先**按 [`docs/deploy.md`](docs/deploy.md)「数据库结构变更」在服务器上迁 prod 库（`ssh aliyun`，用 `node scripts/prisma.mjs db push --env=prod` 或服务器上的 mysql 客户端），**再**部署代码。本地 `db:push` 只改 dev 库、改不到线上；先上代码后迁库会让新查询撞上缺列、打挂线上。库口令只在服务器 `config.prod.yml`，勿写入任何入库文件。
   - 🏛️ **服务器一切由宝塔面板统一管理（红线）**：进程是面板 Node 项目（PM2 模式，`pm2 restart badminton-backend` 与其兼容、可照常用）、站点 vhost 与证书（`*.zorazora.cn` 泛域名、面板自动续签）均由面板维护。**不要**在服务器上手工 `pm2 start` 新进程、手写 vhost、或用 acme.sh 单独签证书——那是影子服务，详见 [`docs/deploy.md`](docs/deploy.md)「宝塔面板统一管理」。
 
 - **前端代码（`frontend/`）**：构建并上传小程序「开发版」（版本号自动递增）

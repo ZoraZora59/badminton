@@ -19,7 +19,7 @@
     color: var(--c-text);
   }
   &__head-mode {
-    font-size: 10px;
+    font-size: 12px;
     color: var(--c-text-4);
   }
 
@@ -105,7 +105,7 @@
   }
   &__pts {
     display: block;
-    font-size: 9px;
+    font-size: 12px;
     color: rgba(255, 255, 255, 0.7);
     margin-top: 3px;
   }
@@ -128,9 +128,13 @@
     align-items: center;
     gap: 11px;
     padding: 10px 11px;
+    border-radius: 10px;
 
     &--dim {
-      opacity: 0.65;
+      opacity: 0.72;
+    }
+    &--me {
+      background: #f3faf5;
     }
   }
   &__badge {
@@ -158,11 +162,34 @@
     overflow: hidden;
     flex-shrink: 0;
   }
-  &__name {
+  &__main {
     flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  &__nameline {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  &__name {
     font-size: 13px;
     font-weight: 600;
     color: var(--c-text);
+  }
+  &__me-tag {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--c-primary-text);
+    background: var(--c-success-bg);
+    padding: 0 6px;
+    border-radius: 6px;
+  }
+  &__sub {
+    font-size: 12px;
+    color: var(--c-text-3);
   }
   &__val {
     font-size: 14px;
@@ -170,7 +197,7 @@
     color: var(--c-text-2);
 
     &--first {
-      color: var(--c-primary);
+      color: var(--c-primary-text);
     }
   }
 }

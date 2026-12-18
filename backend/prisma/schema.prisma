@@ -196,10 +196,11 @@ model Match {
   courtNo   Int
   scoreA    Int?
   scoreB    Int?
-  winner    Team?
-  status    MatchStatus @default(PENDING)
-  createdAt DateTime    @default(now())
-  updatedAt DateTime    @updatedAt
+  winner     Team?
+  status     MatchStatus @default(PENDING)
+  finishedAt DateTime?
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
 
   players MatchPlayer[]
 

@@ -5,7 +5,12 @@ import {
   PlayType,
   GroupMode,
   RotationKind,
+  Gender,
+  SkillLevel,
   courtLabel,
+  effectiveTeamStrength,
+  playerEffectiveWeight,
+  type BalanceStyle,
   type ParticipantVM,
   type GroupingScheduleVM,
   type MatchVM,
@@ -14,17 +19,15 @@ import {
 import { api } from '../../services/endpoints';
 import { toastError } from '../../services/api';
 import { Avatar, Tag, PrimaryButton, Empty, PageFrame } from '../../components';
+import { playTypeText } from '../../utils/format';
 import './index.scss';
 
-// 与建局页「场地数」上限保持一致（1-12），避免 picker indexOf 越界
 const COURT_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const ROUND_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 const clampCourt = (n: number) => Math.min(12, Math.max(1, n));
 
-const STEPS = ['选人', '玩法', '模式', '设置', '看板'];
+const STEPS = ['配置确认', '预览微调'];
 
-// 轮数估算：一轮 = 各场地同时打一局，casual 双打约 15–20 分钟。
-// 用活动时长给「建议轮数」与区间提示，仅作锚点，局长仍可手动调整。
 const MIN_PER_ROUND = 17;
 function estimateRounds(startIso?: string | null, endIso?: string | null) {
   if (!startIso || !endIso) return null;
@@ -40,40 +43,53 @@ function estimateRounds(startIso?: string | null, endIso?: string | null) {
 }
 
 const MODE_DESC: Record<string, string> = {
-  BALANCED: '按水平把每片场地两队配得势均力敌，适合水平参差、想打得公平。',
+  BALANCED: '按水平把每片场地两队配得势均力敌；多人多场地默认同水平同场优先。',
   AMERICANO: '每轮系统换搭档与对手、尽量不重复，个人积分累计，适合多认识人。',
   MEXICANO: '按当前积分动态配对、强弱搭配，越打越平衡刺激，适合个人天梯。',
 };
+
+function isSameSexPair(ps: ParticipantVM[]): boolean {
+  if (ps.length !== 2) return false;
+  const g0 = ps[0].gender;
+  const g1 = ps[1].gender;
+  return (g0 === Gender.MALE && g1 === Gender.MALE) || (g0 === Gender.FEMALE && g1 === Gender.FEMALE);
+}
+
+function teamStrengthOf(ps: ParticipantVM[], isSingles: boolean): number {
+  return effectiveTeamStrength(
+    ps.map((p) => playerEffectiveWeight(p.level as SkillLevel, 0)),
+    isSingles || ps.length <= 1,
+  );
+}
 
 export default function Grouping() {
   const router = useRouter();
   const id = Number(router.params.id);
 
-  // 向导步骤 1..5
+  // 压缩为两步向导：1=配置确认（默认折叠继承项）；2=预览微调
   const [step, setStep] = useState(1);
+  const [expandInherit, setExpandInherit] = useState(false);
+  const [expandLocks, setExpandLocks] = useState(false);
 
-  // 参赛池 + 选人
   const [participants, setParticipants] = useState<ParticipantVM[]>([]);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [loaded, setLoaded] = useState(false);
 
-  // 设置
   const [playType, setPlayType] = useState<PlayType>(PlayType.DOUBLES);
   const [mode, setMode] = useState<GroupMode>(GroupMode.BALANCED);
   const [rotation, setRotation] = useState<RotationKind>(RotationKind.AMERICANO);
+  const [balanceStyle, setBalanceStyle] = useState<BalanceStyle>('TIERED');
   const [courtCount, setCourtCount] = useState(3);
   const [rounds, setRounds] = useState(6);
-  // 活动起止时间：用于按时长估算建议轮数（仅提示，不强绑定）
+  const [lockedPairs, setLockedPairs] = useState<[number, number][]>([]);
+  const [lockDraftPick, setLockDraftPick] = useState<number | null>(null);
+
   const [actStart, setActStart] = useState<string>('');
   const [actEnd, setActEnd] = useState<string | null>(null);
-  // 球馆真实场地编号（建局时选填）：预览这步就按真编号显示，省得开打后再对一次
   const [courtLabels, setCourtLabels] = useState<string | null>(null);
-  // 混双在建局阶段设置，这里只继承活动设置、不再提供开关
   const [mixedDoubles, setMixedDoubles] = useState(false);
-  // 仅首次进入用建局设置初始化向导，之后不覆盖局长的现场调整
   const seededRef = useRef(false);
 
-  // 赛程 / 微调
   const [schedule, setSchedule] = useState<GroupingScheduleVM | null>(null);
   const [activeRound, setActiveRound] = useState(0);
   const [picked, setPicked] = useState<number | null>(null);
@@ -85,21 +101,16 @@ export default function Grouping() {
     try {
       const [list, activity] = await Promise.all([api.listParticipants(id), api.getActivity(id)]);
       setParticipants(list);
-      // 默认全选参赛
       setSelected((prev) => (prev.size === 0 ? new Set(list.map((p) => p.id)) : prev));
-      // 起止时间用于轮数估算提示（每次刷新，渲染区间用）
       setActStart(activity.startAt);
       setActEnd(activity.endAt);
       setCourtLabels(activity.courtLabels ?? null);
-      // 用建局设置作为向导默认值（玩法/场地数/混双/轮数），仅首次
-      // 分组模式不在建局设置：defaultMode 缺省为 BALANCED，向导从智能平衡起步、由用户在此选择
       if (!seededRef.current) {
         seededRef.current = true;
         setPlayType(activity.playType);
         setMode(activity.defaultMode ?? GroupMode.BALANCED);
         setCourtCount(clampCourt(activity.courtCount));
         setMixedDoubles(activity.mixedDoubles ?? false);
-        // 轮数默认按活动时长估算（有结束时间时），否则沿用初始 6 轮
         const est = estimateRounds(activity.startAt, activity.endAt);
         if (est) setRounds(est.suggested);
       }
@@ -123,9 +134,13 @@ export default function Grouping() {
   const selectedList = useMemo(() => participants.filter((p) => selected.has(p.id)), [participants, selected]);
   const roundEst = useMemo(() => estimateRounds(actStart, actEnd), [actStart, actEnd]);
   const perCourt = playType === PlayType.DOUBLES ? 4 : 2;
-  // 选人这步玩法还没选（在第 2 步），只卡「成局最小人数」=2（单打即可成局）。
-  // 双打需 4 人/场：第 2 步有提示、生成赛程时再校验，避免 2 人单打局卡死在第 1 步。
-  const canLeaveStep1 = selectedList.length >= 2;
+  const activeLockedPairs = useMemo(
+    () =>
+      playType === PlayType.DOUBLES
+        ? lockedPairs.filter(([a, b]) => selected.has(a) && selected.has(b))
+        : [],
+    [playType, lockedPairs, selected],
+  );
 
   const toggleSelect = (pid: number) => {
     setSelected((s) => {
@@ -136,8 +151,36 @@ export default function Grouping() {
     });
   };
 
+  const lockedIdSet = useMemo(() => {
+    const s = new Set<number>();
+    lockedPairs.forEach(([a, b]) => {
+      s.add(a);
+      s.add(b);
+    });
+    return s;
+  }, [lockedPairs]);
+
+  const onTapLockPlayer = (pid: number) => {
+    if (lockedIdSet.has(pid)) {
+      setLockedPairs((pairs) => pairs.filter(([a, b]) => a !== pid && b !== pid));
+      if (lockDraftPick === pid) setLockDraftPick(null);
+      return;
+    }
+    if (lockDraftPick == null) {
+      setLockDraftPick(pid);
+      return;
+    }
+    if (lockDraftPick === pid) {
+      setLockDraftPick(null);
+      return;
+    }
+    setLockedPairs((pairs) => [...pairs, [lockDraftPick, pid]]);
+    setLockDraftPick(null);
+  };
+
   const runPreview = useCallback(
     async (nextSeed: number) => {
+      if (generating) return;
       if (selectedList.length < perCourt) {
         Taro.showToast({ title: `参赛人数不足，至少 ${perCourt} 人`, icon: 'none' });
         return;
@@ -152,48 +195,100 @@ export default function Grouping() {
           courtCount,
           rounds,
           mixedDoubles: playType === PlayType.DOUBLES ? mixedDoubles : false,
+          balanceStyle: mode === GroupMode.BALANCED ? balanceStyle : undefined,
+          lockedPairs: activeLockedPairs.length ? activeLockedPairs : undefined,
           seed: nextSeed,
         });
         setSchedule(sc);
         setActiveRound(0);
         setPicked(null);
-        setStep(5);
+        setStep(2);
       } catch (e) {
         toastError(e);
       } finally {
         setGenerating(false);
       }
     },
-    [id, selectedList, perCourt, playType, mode, rotation, courtCount, rounds, mixedDoubles]
+    [
+      generating,
+      id,
+      selectedList,
+      perCourt,
+      playType,
+      mode,
+      rotation,
+      courtCount,
+      rounds,
+      mixedDoubles,
+      balanceStyle,
+      activeLockedPairs,
+    ],
   );
 
   const onGenerate = () => {
     setSeed(1);
-    runPreview(1);
+    void runPreview(1);
   };
   const onRegenerate = () => {
     const next = seed + 1;
     setSeed(next);
-    runPreview(next);
+    void runPreview(next);
   };
 
-  // 微调：本地在 schedule 中对调两名选手（队伍内 / 轮空名单）
+  // 手动换位后即时重算受影响场次的战力/实力差及全局 mixedViolations/avgStrengthGap
   const swapInRound = (sc: GroupingScheduleVM, roundIdx: number, a: number, b: number): GroupingScheduleVM => {
     const round = sc.rounds[roundIdx];
     if (!round) return sc;
+    const isSingles = round.playType === PlayType.SINGLES;
     const replace = (x: number) => (x === a ? b : x === b ? a : x);
-    const mapTeam = (t: MatchTeamVM): MatchTeamVM => ({
-      ...t,
-      participants: t.participants.map((p) => (p.id === a ? pMap.get(b)! : p.id === b ? pMap.get(a)! : p)),
-    });
+    const mapTeam = (t: MatchTeamVM): MatchTeamVM => {
+      const participantsNext = t.participants.map((p) => (p.id === a ? pMap.get(b)! : p.id === b ? pMap.get(a)! : p));
+      return {
+        ...t,
+        participants: participantsNext,
+        strength: teamStrengthOf(participantsNext, isSingles),
+      };
+    };
     const newRound = {
       ...round,
-      matches: round.matches.map((m): MatchVM => ({ ...m, teamA: mapTeam(m.teamA), teamB: mapTeam(m.teamB) })),
+      matches: round.matches.map((m): MatchVM => {
+        const teamA = mapTeam(m.teamA);
+        const teamB = mapTeam(m.teamB);
+        return {
+          ...m,
+          teamA,
+          teamB,
+          strengthGap: Math.round(Math.abs(teamA.strength - teamB.strength) * 10) / 10,
+        };
+      }),
       byeParticipantIds: round.byeParticipantIds.map(replace),
     };
     const newRounds = sc.rounds.slice();
     newRounds[roundIdx] = newRound;
-    return { ...sc, rounds: newRounds };
+
+    let totalGap = 0;
+    let totalMatches = 0;
+    let mixedViols = 0;
+    const isMixed = Boolean(sc.settings.mixedDoubles && sc.settings.playType === PlayType.DOUBLES);
+    for (const r of newRounds) {
+      for (const m of r.matches) {
+        totalMatches++;
+        totalGap += m.strengthGap;
+        if (isMixed) {
+          if (isSameSexPair(m.teamA.participants)) mixedViols++;
+          if (isSameSexPair(m.teamB.participants)) mixedViols++;
+        }
+      }
+    }
+    return {
+      ...sc,
+      rounds: newRounds,
+      metrics: {
+        ...sc.metrics,
+        mixedViolations: mixedViols,
+        avgStrengthGap: totalMatches ? Math.round((totalGap / totalMatches) * 100) / 100 : 0,
+      },
+    };
   };
 
   const onTapPlayer = (pid: number) => {
@@ -212,7 +307,7 @@ export default function Grouping() {
   };
 
   const onConfirm = async () => {
-    if (!schedule) return;
+    if (!schedule || confirming) return;
     setConfirming(true);
     try {
       await api.confirmGrouping(id, schedule);
@@ -246,20 +341,23 @@ export default function Grouping() {
       );
     });
 
-  // 顶部步骤条（可回退到已完成步骤）
-  const goStep = (target: number) => {
-    if (target <= step) {
-      setStep(target);
-      setPicked(null);
-    }
-  };
   const stepBar = (
     <View className="gp__steps">
       {STEPS.map((label, i) => {
         const n = i + 1;
+        const canTap = n === 1 || (n === 2 && schedule != null);
         const state = step === n ? 'cur' : step > n ? 'done' : '';
         return (
-          <View key={label} className="gp__step-wrap" onClick={() => goStep(n)}>
+          <View
+            key={label}
+            className="gp__step-wrap"
+            onClick={() => {
+              if (canTap) {
+                setStep(n);
+                setPicked(null);
+              }
+            }}
+          >
             <Text className={`gp__step ${state ? `gp__step--${state}` : ''}`}>
               {n}. {label}
             </Text>
@@ -272,53 +370,42 @@ export default function Grouping() {
 
   const barNode = (
     <View className="gp__bar">
-      {step > 1 && step < 5 ? (
-        <View className="gp__bar-l">
-          <PrimaryButton text="上一步" variant="outline" onClick={() => goStep(step - 1)} />
-        </View>
-      ) : null}
-
       {step === 1 ? (
         <View className="gp__bar-r">
           <PrimaryButton
-            text={`下一步 · 已选 ${selectedList.length} 人`}
-            onClick={() =>
-              canLeaveStep1
-                ? setStep(2)
-                : Taro.showToast({ title: '至少选 2 人才能开始分组', icon: 'none' })
-            }
+            text="生成赛程"
+            disabled={generating || selectedList.length < perCourt}
+            loading={generating}
+            onClick={onGenerate}
           />
         </View>
-      ) : null}
-
-      {step === 2 || step === 3 ? (
-        <View className="gp__bar-r">
-          <PrimaryButton text="下一步" onClick={() => setStep(step + 1)} />
-        </View>
-      ) : null}
-
-      {step === 4 ? (
-        <View className="gp__bar-r">
-          <PrimaryButton text={generating ? '生成中…' : '生成赛程'} disabled={generating} onClick={onGenerate} />
-        </View>
-      ) : null}
-
-      {step === 5 ? (
+      ) : (
         <>
           <View className="gp__bar-l">
-            <PrimaryButton text={generating ? '重排中…' : '重新生成'} variant="outline" onClick={onRegenerate} />
+            <PrimaryButton
+              text="重新生成"
+              variant="outline"
+              disabled={generating || confirming}
+              loading={generating}
+              onClick={onRegenerate}
+            />
           </View>
           <View className="gp__bar-r">
-            <PrimaryButton text={confirming ? '提交中…' : '确认开打'} onClick={onConfirm} disabled={confirming} />
+            <PrimaryButton
+              text="确认开打"
+              disabled={confirming || generating}
+              loading={confirming}
+              onClick={onConfirm}
+            />
           </View>
         </>
-      ) : null}
+      )}
     </View>
   );
 
   if (!loaded) {
     return (
-      <PageFrame title="分组排兵" activeTab="home" subHeader={stepBar}>
+      <PageFrame title="分组排兵" subHeader={stepBar}>
         <View className="gp__loading">
           <Empty text="加载参赛名单…" />
         </View>
@@ -327,73 +414,85 @@ export default function Grouping() {
   }
 
   return (
-    <PageFrame title="分组排兵" activeTab="home" subHeader={stepBar} footer={barNode}>
+    <PageFrame title="分组排兵" subHeader={stepBar} footer={barNode}>
       <View className="gp__inner">
-          {/* ===== 步骤 1：选人 ===== */}
-          {step === 1 ? (
-            participants.length === 0 ? (
-              <View className="gp__gen">
-                <Empty text="还没有已签到的参赛者" hint="先回签到页确认到场名单，再来分组" />
-              </View>
-            ) : (
-              <>
-                <View className="gp-step-head">
-                  <Text className="gp-step-head__t">谁参加这次分组？</Text>
-                  <Text className="gp-step-head__hint">默认全选，点头像可排除未上场的人</Text>
+        {/* ===== 步骤 1：配置确认（默认折叠已继承的人数/玩法/场地，专注选模式与轮数） ===== */}
+        {step === 1 ? (
+          participants.length === 0 ? (
+            <View className="gp__gen">
+              <Empty text="还没有已签到的参赛者" hint="先回签到页确认到场名单，再来分组" />
+            </View>
+          ) : (
+            <>
+              <View className="gp-inherit" onClick={() => setExpandInherit((v) => !v)}>
+                <View className="gp-inherit__main">
+                  <Text className="gp-inherit__title">已继承现场参数</Text>
+                  <Text className="gp-inherit__val">
+                    {selectedList.length} 人 · {playTypeText(playType)} · {courtCount} 片场地
+                    {mixedActive ? ' · 混双' : ''}
+                  </Text>
                 </View>
-                <View className="gp-pick">
-                  {participants.map((p) => {
-                    const on = selected.has(p.id);
-                    return (
-                      <View
-                        key={p.id}
-                        className={`gp-pick__item ${on ? 'gp-pick__item--on' : 'gp-pick__item--off'}`}
-                        onClick={() => toggleSelect(p.id)}
-                      >
-                        <Avatar name={p.displayName} src={p.avatarUrl} size={40} ring={on} />
-                        <Text className="gp-pick__name">{p.displayName}</Text>
-                        {p.isGuest ? <Text className="gp-pick__guest">临时</Text> : null}
-                        {on ? <View className="gp-pick__tick">✓</View> : null}
+                <Text className="gp-inherit__act">{expandInherit ? '收起 ▲' : '展开调整 ▼'}</Text>
+              </View>
+
+              {expandInherit ? (
+                <View className="gp-inherit__panel">
+                  <Text className="gp__label">参赛名单（点击头像排除未上场）</Text>
+                  <View className="gp-pick">
+                    {participants.map((p) => {
+                      const on = selected.has(p.id);
+                      return (
+                        <View
+                          key={p.id}
+                          className={`gp-pick__item ${on ? 'gp-pick__item--on' : 'gp-pick__item--off'}`}
+                          onClick={() => toggleSelect(p.id)}
+                        >
+                          <Avatar name={p.displayName} src={p.avatarUrl} size={40} ring={on} />
+                          <Text className="gp-pick__name">{p.displayName}</Text>
+                          {p.isGuest ? <Text className="gp-pick__guest">临时</Text> : null}
+                          {on ? <View className="gp-pick__tick">✓</View> : null}
+                        </View>
+                      );
+                    })}
+                  </View>
+
+                  <Text className="gp__label gp__label--mt">玩法与场地</Text>
+                  <View className="gp-seg">
+                    <View
+                      className={`gp-seg__item ${playType === PlayType.DOUBLES ? 'gp-seg__item--on' : ''}`}
+                      onClick={() => setPlayType(PlayType.DOUBLES)}
+                    >
+                      双打 <Text className="gp-seg__sub num">2v2</Text>
+                    </View>
+                    <View
+                      className={`gp-seg__item ${playType === PlayType.SINGLES ? 'gp-seg__item--on' : ''}`}
+                      onClick={() => setPlayType(PlayType.SINGLES)}
+                    >
+                      单打 <Text className="gp-seg__sub num">1v1</Text>
+                    </View>
+                  </View>
+                  <View className="gp__settings">
+                    <Picker
+                      className="gp__picker"
+                      mode="selector"
+                      range={COURT_OPTIONS}
+                      value={Math.max(0, COURT_OPTIONS.indexOf(courtCount))}
+                      onChange={(e) => setCourtCount(COURT_OPTIONS[Number(e.detail.value)])}
+                    >
+                      <View className="gp-stat">
+                        <Text className="gp-stat__k">可用场地数</Text>
+                        <Text className="gp-stat__v num">{courtCount} 片</Text>
                       </View>
-                    );
-                  })}
+                    </Picker>
+                  </View>
                 </View>
-              </>
-            )
-          ) : null}
+              ) : null}
 
-          {/* ===== 步骤 2：玩法 ===== */}
-          {step === 2 ? (
-            <>
               <View className="gp-step-head">
-                <Text className="gp-step-head__t">选择玩法</Text>
-                <Text className="gp-step-head__hint">已沿用建局设置，可按现场情况调整</Text>
+                <Text className="gp-step-head__t">分组模式与轮数</Text>
+                <Text className="gp-step-head__hint">每片场地需 {perCourt} 人，当前已选 {selectedList.length} 人</Text>
               </View>
-              <View className="gp-seg">
-                <View
-                  className={`gp-seg__item ${playType === PlayType.DOUBLES ? 'gp-seg__item--on' : ''}`}
-                  onClick={() => setPlayType(PlayType.DOUBLES)}
-                >
-                  双打 <Text className="gp-seg__sub num">2v2</Text>
-                </View>
-                <View
-                  className={`gp-seg__item ${playType === PlayType.SINGLES ? 'gp-seg__item--on' : ''}`}
-                  onClick={() => setPlayType(PlayType.SINGLES)}
-                >
-                  单打 <Text className="gp-seg__sub num">1v1</Text>
-                </View>
-              </View>
-              <Text className="gp-note">每片场地需要 {perCourt} 人，当前已选 {selectedList.length} 人。</Text>
-            </>
-          ) : null}
 
-          {/* ===== 步骤 3：模式 ===== */}
-          {step === 3 ? (
-            <>
-              <View className="gp-step-head">
-                <Text className="gp-step-head__t">选择分组模式</Text>
-                <Text className="gp-step-head__hint">开打时按现场情况选择，决定每轮如何配对</Text>
-              </View>
               <View className="gp-seg">
                 <View
                   className={`gp-seg__item gp-seg__item--dark ${mode === GroupMode.BALANCED ? 'gp-seg__item--on-dark' : ''}`}
@@ -408,6 +507,24 @@ export default function Grouping() {
                   自动轮转
                 </View>
               </View>
+
+              {mode === GroupMode.BALANCED && courtCount > 1 ? (
+                <View className="gp-seg gp-seg--sub">
+                  <View
+                    className={`gp-seg__item ${balanceStyle === 'TIERED' ? 'gp-seg__item--on' : ''}`}
+                    onClick={() => setBalanceStyle('TIERED')}
+                  >
+                    同水平同场
+                  </View>
+                  <View
+                    className={`gp-seg__item ${balanceStyle === 'MIXED_ALL' ? 'gp-seg__item--on' : ''}`}
+                    onClick={() => setBalanceStyle('MIXED_ALL')}
+                  >
+                    全场强弱混配
+                  </View>
+                </View>
+              ) : null}
+
               {mode === GroupMode.ROTATION ? (
                 <View className="gp-seg gp-seg--sub">
                   <View
@@ -424,168 +541,183 @@ export default function Grouping() {
                   </View>
                 </View>
               ) : null}
+
               <View className="gp-desc">
                 <Text className="gp-desc__txt">
                   {mode === GroupMode.BALANCED ? MODE_DESC.BALANCED : MODE_DESC[rotation]}
                 </Text>
               </View>
-            </>
-          ) : null}
 
-          {/* ===== 步骤 4：设置 ===== */}
-          {step === 4 ? (
-            <>
-              <View className="gp-step-head">
-                <Text className="gp-step-head__t">场地与轮数</Text>
-              </View>
               <View className="gp__settings">
                 <Picker
-                  mode="selector"
-                  range={COURT_OPTIONS}
-                  value={COURT_OPTIONS.indexOf(courtCount)}
-                  onChange={(e) => setCourtCount(COURT_OPTIONS[Number(e.detail.value)])}
-                >
-                  <View className="gp-stat">
-                    <Text className="gp-stat__k">场地</Text>
-                    <Text className="gp-stat__v num">{courtCount}</Text>
-                  </View>
-                </Picker>
-                <Picker
+                  className="gp__picker"
                   mode="selector"
                   range={ROUND_OPTIONS}
-                  value={ROUND_OPTIONS.indexOf(rounds)}
+                  value={Math.max(0, ROUND_OPTIONS.indexOf(rounds))}
                   onChange={(e) => setRounds(ROUND_OPTIONS[Number(e.detail.value)])}
                 >
                   <View className="gp-stat">
-                    <Text className="gp-stat__k">轮数</Text>
-                    <Text className="gp-stat__v num">{rounds}</Text>
+                    <Text className="gp-stat__k">总轮数</Text>
+                    <Text className="gp-stat__v num">{rounds} 轮</Text>
                   </View>
                 </Picker>
               </View>
+
               {roundEst ? (
                 <Text className="gp-note">
                   本局约 {(roundEst.durMin / 60).toFixed(1)} 小时，建议
                   {roundEst.lo === roundEst.hi ? ` ${roundEst.lo} ` : ` ${roundEst.lo}–${roundEst.hi} `}
-                  轮（按每轮约 15–20 分钟估算，可上下手动调整）。
+                  轮（可点击上方切换）。
                 </Text>
               ) : null}
-              {mixedActive ? (
-                <Text className="gp-note">本局已开启混双（建局设置）：每队尽量一男一女，性别人数不足时生成后会提示无法满足的队伍。</Text>
-              ) : null}
-            </>
-          ) : null}
 
-          {/* ===== 步骤 5：看板 + 微调 ===== */}
-          {step === 5 && schedule ? (
-            <>
-              <View className="gp-metrics">
-                <View className="gp-metrics__cell">
-                  <Text className="gp-metrics__v num">{schedule.metrics.rounds}</Text>
-                  <Text className="gp-metrics__k">轮</Text>
-                </View>
-                <View className="gp-metrics__line" />
-                <View className="gp-metrics__cell">
-                  <Text className="gp-metrics__v num">{schedule.metrics.totalMatches}</Text>
-                  <Text className="gp-metrics__k">总场次</Text>
-                </View>
-                <View className="gp-metrics__line" />
-                <View className="gp-metrics__cell">
-                  <Text className="gp-metrics__v num">
-                    {schedule.metrics.appearancesMin === schedule.metrics.appearancesMax
-                      ? schedule.metrics.appearancesMin
-                      : `${schedule.metrics.appearancesMin}–${schedule.metrics.appearancesMax}`}
-                  </Text>
-                  <Text className="gp-metrics__k">人均场次</Text>
-                </View>
-                <View className="gp-metrics__line" />
-                <View className="gp-metrics__cell">
-                  <Text className="gp-metrics__v num">{schedule.metrics.byePerRound}</Text>
-                  <Text className="gp-metrics__k">轮空/轮</Text>
-                </View>
-              </View>
-
-              {/* 混双约束提示 */}
-              {mixedActive ? (
-                <View className={`gp-mixed ${mixedViolations > 0 ? 'gp-mixed--warn' : 'gp-mixed--ok'}`}>
-                  <Text className="gp-mixed__txt">
-                    {mixedViolations > 0
-                      ? `混双：${mixedViolations} 队因性别人数不足无法满足男女搭配，可手动换位调整`
-                      : '混双已满足：每队均为男女搭配'}
-                  </Text>
-                </View>
-              ) : null}
-
-              {/* 轮次 chips */}
-              <ScrollView scrollX className="gp-rounds">
-                {schedule.rounds.map((r, i) => (
-                  <View
-                    key={r.index}
-                    className={`gp-rounds__chip ${i === activeRound ? 'gp-rounds__chip--on' : ''}`}
-                    onClick={() => {
-                      setActiveRound(i);
-                      setPicked(null);
-                    }}
-                  >
-                    <Text className="num">R{r.index + 1}</Text>
+              {playType === PlayType.DOUBLES && selectedList.length >= 4 ? (
+                <View className="gp-locks">
+                  <View className="gp-locks__head" onClick={() => setExpandLocks((v) => !v)}>
+                    <Text className="gp-locks__title">
+                      固定搭档（选填{activeLockedPairs.length ? ` · 已配 ${activeLockedPairs.length} 对` : ''}）
+                    </Text>
+                    <Text className="gp-locks__act">{expandLocks ? '收起 ▲' : '设置 ▼'}</Text>
                   </View>
-                ))}
-              </ScrollView>
-
-              <View className="gp-roundhead">
-                <Text className="gp-roundhead__t">第 {activeRound + 1} 轮对阵</Text>
-                <Text className="gp-roundhead__hint">选中一人再点另一人（含轮空席）即可换位</Text>
-              </View>
-
-              {/* 当前轮对阵卡 */}
-              <View className="gp-court">
-                {round && round.matches.length > 0 ? (
-                  round.matches.map((m) => (
-                    <View key={String(m.id)} className="gp-court__match">
-                      <View className="gp-court__row">
-                        <Text className="gp-court__court">场地 {courtLabel(courtLabels, m.courtNo)}</Text>
-                        {mode === GroupMode.BALANCED ? (
-                          <Tag text={`实力差 ${m.strengthGap}`} tone="success" />
-                        ) : null}
-                      </View>
-                      <View className="gp-court__teams">
-                        <View className="gp-court__team">{teamCells(m.teamA, 'a')}</View>
-                        <Text className="gp-court__vs num">VS</Text>
-                        <View className="gp-court__team">{teamCells(m.teamB, 'b')}</View>
+                  {expandLocks ? (
+                    <View className="gp-locks__body">
+                      <Text className="gp-locks__hint">
+                        {lockDraftPick != null
+                          ? `已选「${pMap.get(lockDraftPick)?.displayName}」，再点另一位组成固搭`
+                          : '依次点选两位球友设为固搭（同场尽量同队）；点已配对成员可取消'}
+                      </Text>
+                      <View className="gp-locks__chips">
+                        {selectedList.map((p) => {
+                          const isDraft = lockDraftPick === p.id;
+                          const isLocked = lockedIdSet.has(p.id);
+                          return (
+                            <View
+                              key={p.id}
+                              className={`gp-locks__chip ${
+                                isDraft ? 'gp-locks__chip--pick' : isLocked ? 'gp-locks__chip--on' : ''
+                              }`}
+                              onClick={() => onTapLockPlayer(p.id)}
+                            >
+                              {p.displayName}
+                            </View>
+                          );
+                        })}
                       </View>
                     </View>
-                  ))
-                ) : (
-                  <Text className="gp-court__none">本轮无对阵</Text>
-                )}
-              </View>
-
-              {/* 轮空名单 */}
-              {byeNames.length > 0 ? (
-                <View className="gp-bye">
-                  <Text className="gp-bye__tag">轮空</Text>
-                  <Text className="gp-bye__txt">本轮 {byeNames.length} 人休息</Text>
-                  <View className="gp-bye__list">
-                    {byeNames.map((p) => {
-                      const on = picked === p.id;
-                      return (
-                        <View
-                          key={p.id}
-                          className={`gp-bye__item ${on ? 'gp-bye__item--on' : ''}`}
-                          onClick={() => onTapPlayer(p.id)}
-                        >
-                          <Avatar name={p.displayName} src={p.avatarUrl} size={18} />
-                          <Text className="gp-bye__name">{p.displayName}</Text>
-                        </View>
-                      );
-                    })}
-                  </View>
+                  ) : null}
                 </View>
               ) : null}
             </>
-          ) : null}
+          )
+        ) : null}
 
-          <View className="gp__scroll-pad" />
-        </View>
+        {/* ===== 步骤 2：预览 + 微调 ===== */}
+        {step === 2 && schedule ? (
+          <>
+            <View className="gp-metrics">
+              <View className="gp-metrics__cell">
+                <Text className="gp-metrics__v num">{schedule.metrics.rounds}</Text>
+                <Text className="gp-metrics__k">轮</Text>
+              </View>
+              <View className="gp-metrics__line" />
+              <View className="gp-metrics__cell">
+                <Text className="gp-metrics__v num">{schedule.metrics.totalMatches}</Text>
+                <Text className="gp-metrics__k">总场次</Text>
+              </View>
+              <View className="gp-metrics__line" />
+              <View className="gp-metrics__cell">
+                <Text className="gp-metrics__v num">
+                  {schedule.metrics.appearancesMin === schedule.metrics.appearancesMax
+                    ? schedule.metrics.appearancesMin
+                    : `${schedule.metrics.appearancesMin}–${schedule.metrics.appearancesMax}`}
+                </Text>
+                <Text className="gp-metrics__k">人均场次</Text>
+              </View>
+              <View className="gp-metrics__line" />
+              <View className="gp-metrics__cell">
+                <Text className="gp-metrics__v num">{schedule.metrics.byePerRound}</Text>
+                <Text className="gp-metrics__k">轮空/轮</Text>
+              </View>
+            </View>
+
+            {mixedActive ? (
+              <View className={`gp-mixed ${mixedViolations > 0 ? 'gp-mixed--warn' : 'gp-mixed--ok'}`}>
+                <Text className="gp-mixed__txt">
+                  {mixedViolations > 0
+                    ? `混双：${mixedViolations} 队因性别人数不足无法满足男女搭配，可手动换位调整`
+                    : '混双已满足：每队均为男女搭配'}
+                </Text>
+              </View>
+            ) : null}
+
+            <ScrollView scrollX className="gp-rounds">
+              {schedule.rounds.map((r, i) => (
+                <View
+                  key={r.index}
+                  className={`gp-rounds__chip ${i === activeRound ? 'gp-rounds__chip--on' : ''}`}
+                  onClick={() => {
+                    setActiveRound(i);
+                    setPicked(null);
+                  }}
+                >
+                  <Text className="num">R{r.index}</Text>
+                </View>
+              ))}
+            </ScrollView>
+
+            <View className="gp-roundhead">
+              <Text className="gp-roundhead__t">第 {activeRound + 1} 轮对阵</Text>
+              <Text className="gp-roundhead__hint">选中一人再点另一人（含轮空席）即可换位</Text>
+            </View>
+
+            <View className="gp-court">
+              {round && round.matches.length > 0 ? (
+                round.matches.map((m) => (
+                  <View key={String(m.id)} className="gp-court__match">
+                    <View className="gp-court__row">
+                      <Text className="gp-court__court">场地 {courtLabel(courtLabels, m.courtNo)}</Text>
+                      {mode === GroupMode.BALANCED ? (
+                        <Tag text={`实力差 ${m.strengthGap}`} tone="success" />
+                      ) : null}
+                    </View>
+                    <View className="gp-court__teams">
+                      <View className="gp-court__team">{teamCells(m.teamA, 'a')}</View>
+                      <Text className="gp-court__vs num">VS</Text>
+                      <View className="gp-court__team">{teamCells(m.teamB, 'b')}</View>
+                    </View>
+                  </View>
+                ))
+              ) : (
+                <Text className="gp-court__none">本轮无对阵</Text>
+              )}
+            </View>
+
+            {byeNames.length > 0 ? (
+              <View className="gp-bye">
+                <Text className="gp-bye__tag">轮空</Text>
+                <Text className="gp-bye__txt">本轮 {byeNames.length} 人休息</Text>
+                <View className="gp-bye__list">
+                  {byeNames.map((p) => {
+                    const on = picked === p.id;
+                    return (
+                      <View
+                        key={p.id}
+                        className={`gp-bye__item ${on ? 'gp-bye__item--on' : ''}`}
+                        onClick={() => onTapPlayer(p.id)}
+                      >
+                        <Avatar name={p.displayName} src={p.avatarUrl} size={18} />
+                        <Text className="gp-bye__name">{p.displayName}</Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : null}
+          </>
+        ) : null}
+
+        <View className="gp__scroll-pad" />
+      </View>
     </PageFrame>
   );
 }

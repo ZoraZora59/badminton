@@ -1,39 +1,135 @@
-import type { PrismaClient } from '@prisma/client';
-import type { BoardVM, GroupingPreviewReq, GroupingScheduleVM, GroupingSettings, ParticipantVM } from '@badminton/shared';
-import { ActivityStatus, GroupMode, MatchStatus, PlayType, RotationKind, Team, levelWeight } from '@badminton/shared';
+import type { Prisma, PrismaClient } from '@prisma/client';
+import type {
+  BalanceStyle,
+  BoardVM,
+  GroupingPreviewReq,
+  GroupingScheduleVM,
+  GroupingSettings,
+  NextRoundReq,
+  ParticipantVM,
+  ReplanGroupingReq,
+} from '@badminton/shared';
+import {
+  ActivityStatus,
+  Gender,
+  GroupMode,
+  MatchStatus,
+  PlayType,
+  RotationKind,
+  SkillLevel,
+  Team,
+  playerEffectiveWeight,
+} from '@badminton/shared';
 import { Errors } from '../../lib/errors';
 import { toParticipantVM } from '../checkin/mapper';
 import { getBoard } from '../matches/service';
-import { generateSchedule, type EnginePlayer } from './engine';
+import {
+  buildHistoryFromRounds,
+  generateNextRounds,
+  generateSchedule,
+  type EnginePlayer,
+  type EngineRound,
+} from './engine';
 import { engineToScheduleVM } from './mapper';
 
 function perCourtOf(playType: PlayType) {
   return playType === PlayType.DOUBLES ? 4 : 2;
 }
 
+function toEnginePlayers(
+  parts: Array<{ id: number; level: string; gender: string }>,
+): EnginePlayer[] {
+  return parts.map((p) => ({
+    id: p.id,
+    weight: playerEffectiveWeight(p.level as SkillLevel, 0),
+    gender: p.gender as Gender,
+  }));
+}
+
+function buildLiveStandings(
+  rounds: Array<{
+    matches: Array<{
+      status: string;
+      scoreA: number | null;
+      scoreB: number | null;
+      players: Array<{ participantId: number; team: string }>;
+    }>;
+  }>,
+): Record<number, number> | undefined {
+  const standings: Record<number, number> = {};
+  let hasAny = false;
+  for (const r of rounds) {
+    for (const m of r.matches) {
+      if (m.status !== MatchStatus.FINISHED || m.scoreA == null || m.scoreB == null) continue;
+      hasAny = true;
+      for (const mp of m.players) {
+        const pts = mp.team === Team.A ? m.scoreA : m.scoreB;
+        standings[mp.participantId] = (standings[mp.participantId] ?? 0) + pts;
+      }
+    }
+  }
+  return hasAny ? standings : undefined;
+}
+
+async function persistScheduleRounds(
+  tx: Prisma.TransactionClient,
+  activityId: number,
+  rounds: Array<{
+    index: number;
+    byeParticipantIds: number[];
+    matches: Array<{
+      courtNo: number;
+      teamA: { participants: Array<{ id: number }> };
+      teamB: { participants: Array<{ id: number }> };
+    }>;
+  }>,
+  settings: { mode: GroupMode; playType: PlayType; rotation?: RotationKind },
+) {
+  for (const r of rounds) {
+    const round = await tx.round.create({
+      data: {
+        activityId,
+        index: r.index,
+        mode: settings.mode,
+        playType: settings.playType,
+        rotation: settings.rotation ?? null,
+        byeJson: r.byeParticipantIds,
+      },
+    });
+    for (const m of r.matches) {
+      const match = await tx.match.create({ data: { roundId: round.id, courtNo: m.courtNo } });
+      const players = [
+        ...m.teamA.participants.map((p) => ({ matchId: match.id, participantId: p.id, team: Team.A })),
+        ...m.teamB.participants.map((p) => ({ matchId: match.id, participantId: p.id, team: Team.B })),
+      ];
+      await tx.matchPlayer.createMany({ data: players });
+    }
+  }
+}
+
 /** 生成对阵草稿（不落库） */
 export async function previewGrouping(
   prisma: PrismaClient,
   activityId: number,
+  hostId: number,
   req: GroupingPreviewReq,
 ): Promise<GroupingScheduleVM> {
   const activity = await prisma.activity.findUnique({ where: { id: activityId } });
   if (!activity) throw Errors.notFound('活动不存在');
+  if (activity.hostId !== hostId) throw Errors.forbidden('仅局长可操作');
 
+  const uniqueIds = [...new Set(req.participantIds)];
   const parts = await prisma.participant.findMany({
-    where: { id: { in: req.participantIds }, activityId },
+    where: { id: { in: uniqueIds }, activityId },
     include: { user: true },
   });
-  if (parts.length !== req.participantIds.length) throw Errors.badRequest('参赛者列表含非法 id');
+  if (parts.length !== uniqueIds.length) throw Errors.badRequest('参赛者列表含非法 id');
   const perCourt = perCourtOf(req.playType);
   if (parts.length < perCourt) throw Errors.badRequest(`参赛者不足，至少需要 ${perCourt} 人`);
   if (req.mode === GroupMode.ROTATION && !req.rotation) throw Errors.badRequest('轮转模式需指定 americano/mexicano');
 
-  const players: EnginePlayer[] = parts.map((p) => ({
-    id: p.id,
-    weight: levelWeight(p.level as never),
-    gender: p.gender as never,
-  }));
+  const players = toEnginePlayers(parts);
+  const balanceStyle: BalanceStyle = req.balanceStyle ?? 'TIERED';
 
   const schedule = generateSchedule(players, {
     playType: req.playType,
@@ -42,6 +138,9 @@ export async function previewGrouping(
     courtCount: req.courtCount,
     rounds: req.rounds,
     mixedDoubles: req.mixedDoubles,
+    balanceStyle,
+    lockedPairs: req.lockedPairs,
+    prioritizeLate: req.prioritizeLate,
     seed: req.seed,
   });
 
@@ -53,6 +152,9 @@ export async function previewGrouping(
     courtCount: req.courtCount,
     rounds: req.rounds,
     mixedDoubles: req.mixedDoubles,
+    balanceStyle,
+    lockedPairs: req.lockedPairs,
+    prioritizeLate: req.prioritizeLate,
     seed: req.seed,
   };
   return engineToScheduleVM(schedule, settings, pmap);
@@ -60,8 +162,7 @@ export async function previewGrouping(
 
 /**
  * 确认开打：落库 Round/Match/MatchPlayer，活动转 ONGOING。
- * 重新确认默认覆盖旧赛程；但**已经记了分的场次不能被覆盖**——
- * Match 对 Round 是 onDelete: Cascade，删旧 Round 会把已打完的比分一起带走（数据丢失）。
+ * 重新确认默认覆盖旧赛程；但已经记了分的场次不能被覆盖。
  */
 export async function confirmGrouping(
   prisma: PrismaClient,
@@ -74,39 +175,209 @@ export async function confirmGrouping(
   if (activity.hostId !== hostId) throw Errors.forbidden('仅局长可确认分组');
 
   await prisma.$transaction(async (tx) => {
-    // 守卫放在事务内、删除之前：与 deleteMany 同一把事务，避免「查完到删之间有人刚记完分」。
-    // 只拦「已经有比分」这一种情况——开打后一局都没打完就重排阵容是合理需求，继续放行。
     const scoredCount = await tx.match.count({
       where: { round: { activityId }, status: MatchStatus.FINISHED },
     });
     if (scoredCount > 0) {
       throw Errors.conflict(
-        `本场已经记了 ${scoredCount} 局比分，重新分组会把这些成绩清空。想调整阵容，请在对阵看板上换人。`,
+        `本场已经记了 ${scoredCount} 局比分，重新分组会把这些成绩清空。想调整阵容或重排未打轮次，请在看板上操作。`,
       );
     }
-    // 覆盖旧赛程
     await tx.round.deleteMany({ where: { activityId } });
-    for (const r of schedule.rounds) {
-      const round = await tx.round.create({
-        data: {
-          activityId,
-          index: r.index,
-          mode: schedule.settings.mode,
-          playType: schedule.settings.playType,
-          rotation: schedule.settings.rotation ?? null,
-          byeJson: r.byeParticipantIds,
-        },
-      });
-      for (const m of r.matches) {
-        const match = await tx.match.create({ data: { roundId: round.id, courtNo: m.courtNo } });
-        const players = [
-          ...m.teamA.participants.map((p) => ({ matchId: match.id, participantId: p.id, team: Team.A })),
-          ...m.teamB.participants.map((p) => ({ matchId: match.id, participantId: p.id, team: Team.B })),
-        ];
-        await tx.matchPlayer.createMany({ data: players });
-      }
-    }
+    await persistScheduleRounds(tx, activityId, schedule.rounds, schedule.settings);
     await tx.activity.update({ where: { id: activityId }, data: { status: ActivityStatus.ONGOING } });
+  });
+
+  return getBoard(prisma, activityId);
+}
+
+function dbRoundsToEngineRounds(
+  rounds: Array<{
+    index: number;
+    byeJson: unknown;
+    matches: Array<{
+      courtNo: number;
+      players: Array<{ participantId: number; team: string }>;
+    }>;
+  }>,
+): EngineRound[] {
+  return rounds.map((r) => ({
+    index: r.index,
+    byes: Array.isArray(r.byeJson) ? (r.byeJson as number[]) : [],
+    matches: r.matches.map((m) => {
+      const a = m.players.filter((p) => p.team === Team.A).map((p) => p.participantId);
+      const b = m.players.filter((p) => p.team === Team.B).map((p) => p.participantId);
+      return {
+        courtNo: m.courtNo,
+        teamA: { ids: a, strength: 0 },
+        teamB: { ids: b, strength: 0 },
+        strengthGap: 0,
+      };
+    }),
+  }));
+}
+
+/**
+ * 重排后续未打轮次：保留已开打/已完成轮次，带上全部历史重新安排剩余 PENDING 轮次
+ */
+export async function replanRemainingRounds(
+  prisma: PrismaClient,
+  activityId: number,
+  hostId: number,
+  req: ReplanGroupingReq,
+): Promise<BoardVM> {
+  const activity = await prisma.activity.findUnique({ where: { id: activityId } });
+  if (!activity) throw Errors.notFound('活动不存在');
+  if (activity.hostId !== hostId) throw Errors.forbidden('仅局长可操作');
+  if (activity.status !== ActivityStatus.ONGOING && activity.status !== ActivityStatus.SIGNUP) {
+    throw Errors.badRequest('活动已结束或取消，无法重排');
+  }
+
+  const allRounds = await prisma.round.findMany({
+    where: { activityId },
+    include: { matches: { include: { players: true }, orderBy: { courtNo: 'asc' } } },
+    orderBy: { index: 'asc' },
+  });
+  if (allRounds.length === 0) throw Errors.badRequest('尚未生成分组');
+
+  const lastLockedIdx = allRounds.reduce((acc, r) => {
+    const hasStarted = r.matches.some((m) => m.status !== MatchStatus.PENDING);
+    return hasStarted ? Math.max(acc, r.index) : acc;
+  }, 0);
+
+  const lockedRounds = allRounds.filter((r) => r.index <= lastLockedIdx);
+  const pendingRounds = allRounds.filter((r) => r.index > lastLockedIdx);
+  if (pendingRounds.length === 0) {
+    throw Errors.badRequest('所有轮次都已开打或结束，如需继续请使用「再加一轮」');
+  }
+
+  const uniqueIds = [...new Set(req.participantIds)];
+  const allParts = await prisma.participant.findMany({ where: { activityId }, include: { user: true } });
+  const partMap = new Map(allParts.map((p) => [p.id, p]));
+  const activeParts = uniqueIds.map((id) => partMap.get(id)).filter((p): p is NonNullable<typeof p> => Boolean(p));
+  if (activeParts.length !== uniqueIds.length) throw Errors.badRequest('参赛者列表含非法 id');
+
+  const refRound = pendingRounds[0];
+  const playType = refRound.playType as PlayType;
+  const mode = refRound.mode as GroupMode;
+  const rotation = (refRound.rotation as RotationKind | null) ?? undefined;
+  const perCourt = perCourtOf(playType);
+  if (activeParts.length < perCourt) throw Errors.badRequest(`参赛者不足，至少需要 ${perCourt} 人`);
+
+  const activePlayers = toEnginePlayers(activeParts);
+  const allHistoryPlayers = toEnginePlayers(allParts);
+  const history = buildHistoryFromRounds(allHistoryPlayers, dbRoundsToEngineRounds(lockedRounds));
+  const standings =
+    mode === GroupMode.ROTATION && rotation === RotationKind.MEXICANO ? buildLiveStandings(lockedRounds) : undefined;
+
+  const settings: GroupingSettings = {
+    playType,
+    mode,
+    rotation,
+    courtCount: activity.courtCount,
+    rounds: pendingRounds.length,
+    mixedDoubles: activity.mixedDoubles,
+    balanceStyle: req.balanceStyle ?? 'TIERED',
+    lockedPairs: req.lockedPairs,
+    prioritizeLate: req.prioritizeLate ?? true,
+    seed: req.seed ?? Date.now() % 100000,
+  };
+
+  const nextSchedule = generateNextRounds(
+    activePlayers,
+    { ...settings, standings },
+    history,
+    lastLockedIdx + 1,
+  );
+  const pmap = new Map<number, ParticipantVM>(activeParts.map((p) => [p.id, toParticipantVM(p)]));
+  const vm = engineToScheduleVM(nextSchedule, settings, pmap);
+  const pendingIds = pendingRounds.map((r) => r.id);
+
+  await prisma.$transaction(async (tx) => {
+    const raced = await tx.match.count({
+      where: { roundId: { in: pendingIds }, status: { not: MatchStatus.PENDING } },
+    });
+    if (raced > 0) {
+      throw Errors.conflict('后续轮次刚刚有人开始计分，请刷新看板后重试');
+    }
+    await tx.round.deleteMany({ where: { id: { in: pendingIds } } });
+    await persistScheduleRounds(tx, activityId, vm.rounds, settings);
+  });
+
+  return getBoard(prisma, activityId);
+}
+
+/**
+ * 追加下一轮（或 N 轮）：保留全部已有轮次历史，支持墨式按当前实时积分排下一轮与打嗨后加轮
+ */
+export async function appendNextRounds(
+  prisma: PrismaClient,
+  activityId: number,
+  hostId: number,
+  req: NextRoundReq,
+): Promise<BoardVM> {
+  const activity = await prisma.activity.findUnique({ where: { id: activityId } });
+  if (!activity) throw Errors.notFound('活动不存在');
+  if (activity.hostId !== hostId) throw Errors.forbidden('仅局长可操作');
+  if (activity.status !== ActivityStatus.ONGOING && activity.status !== ActivityStatus.SIGNUP) {
+    throw Errors.badRequest('活动已结束或取消，无法追加轮次');
+  }
+
+  const addRounds = Math.min(10, Math.max(1, Math.floor(req.addRounds ?? 1)));
+  const allRounds = await prisma.round.findMany({
+    where: { activityId },
+    include: { matches: { include: { players: true }, orderBy: { courtNo: 'asc' } } },
+    orderBy: { index: 'asc' },
+  });
+  if (allRounds.length === 0) throw Errors.badRequest('请先完成初始分组');
+  if (allRounds.length + addRounds > 30) throw Errors.badRequest('总轮数最多 30 轮');
+
+  const uniqueIds = [...new Set(req.participantIds)];
+  const allParts = await prisma.participant.findMany({ where: { activityId }, include: { user: true } });
+  const partMap = new Map(allParts.map((p) => [p.id, p]));
+  const activeParts = uniqueIds.map((id) => partMap.get(id)).filter((p): p is NonNullable<typeof p> => Boolean(p));
+  if (activeParts.length !== uniqueIds.length) throw Errors.badRequest('参赛者列表含非法 id');
+
+  const lastRound = allRounds[allRounds.length - 1];
+  const playType = lastRound.playType as PlayType;
+  const mode = lastRound.mode as GroupMode;
+  const rotation = (lastRound.rotation as RotationKind | null) ?? undefined;
+  const perCourt = perCourtOf(playType);
+  if (activeParts.length < perCourt) throw Errors.badRequest(`参赛者不足，至少需要 ${perCourt} 人`);
+
+  const activePlayers = toEnginePlayers(activeParts);
+  const allHistoryPlayers = toEnginePlayers(allParts);
+  const history = buildHistoryFromRounds(allHistoryPlayers, dbRoundsToEngineRounds(allRounds));
+  const standings =
+    mode === GroupMode.ROTATION && rotation === RotationKind.MEXICANO ? buildLiveStandings(allRounds) : undefined;
+
+  const settings: GroupingSettings = {
+    playType,
+    mode,
+    rotation,
+    courtCount: activity.courtCount,
+    rounds: addRounds,
+    mixedDoubles: activity.mixedDoubles,
+    balanceStyle: req.balanceStyle ?? 'TIERED',
+    lockedPairs: req.lockedPairs,
+    prioritizeLate: req.prioritizeLate ?? true,
+    seed: req.seed ?? Date.now() % 100000,
+  };
+
+  const nextSchedule = generateNextRounds(
+    activePlayers,
+    { ...settings, standings },
+    history,
+    lastRound.index + 1,
+  );
+  const pmap = new Map<number, ParticipantVM>(activeParts.map((p) => [p.id, toParticipantVM(p)]));
+  const vm = engineToScheduleVM(nextSchedule, settings, pmap);
+
+  await prisma.$transaction(async (tx) => {
+    await persistScheduleRounds(tx, activityId, vm.rounds, settings);
+    if (activity.status === ActivityStatus.SIGNUP) {
+      await tx.activity.update({ where: { id: activityId }, data: { status: ActivityStatus.ONGOING } });
+    }
   });
 
   return getBoard(prisma, activityId);

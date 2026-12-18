@@ -1,6 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import { GroupMode, PlayType, RotationKind, Gender } from '@badminton/shared';
-import { generateSchedule, type EnginePlayer, type EngineSchedule, type EngineSettings } from '../src/modules/grouping/engine';
+import {
+  buildHistoryFromRounds,
+  generateNextRounds,
+  generateSchedule,
+  type EnginePlayer,
+  type EngineSchedule,
+  type EngineSettings,
+} from '../src/modules/grouping/engine';
 
 function makePlayers(weights: number[]): EnginePlayer[] {
   return weights.map((w, i) => ({ id: i + 1, weight: w, gender: Gender.UNKNOWN }));
@@ -103,10 +110,18 @@ describe('grouping engine — 出场/轮空均衡', () => {
 });
 
 describe('grouping engine — 平衡模式：场内两队势均力敌', () => {
-  it('4人一场 a>=b>=c>=d → {a,d} vs {b,c}，实力差最小', () => {
-    const players = makePlayers([6, 4, 3, 1]); // 期望 {6,1}=7 vs {4,3}=7
+  it('4人一场 a>=b>=c>=d → {a,d} vs {b,c}，实力差最小（双打体现木桶效应打折）', () => {
+    const players = makePlayers([6, 4, 3, 1]); // {6,1} -> 0.8*6+1.2*1 = 6.0 vs {4,3} -> 0.8*4+1.2*3 = 6.8，差 0.8（优于其他拆法 {6,3}=8.4 vs {4,1}=4.4 差 4.0）
     const settings: EngineSettings = { playType: PlayType.DOUBLES, mode: GroupMode.BALANCED, courtCount: 1, rounds: 1, seed: 1 };
     const schedule = generateSchedule(players, settings);
+    const m = schedule.rounds[0].matches[0];
+    expect(m.strengthGap).toBe(0.8);
+    expect(m.strengthGap).toBeCloseTo(Math.abs(m.teamA.strength - m.teamB.strength), 1);
+  });
+
+  it('4人同档搭档 [5,3,5,3] → 实力差为 0', () => {
+    const players = makePlayers([5, 5, 3, 3]);
+    const schedule = generateSchedule(players, { playType: PlayType.DOUBLES, mode: GroupMode.BALANCED, courtCount: 1, rounds: 1, seed: 1 });
     const m = schedule.rounds[0].matches[0];
     expect(m.strengthGap).toBe(0);
     expect(m.teamA.strength).toBe(m.teamB.strength);
@@ -174,11 +189,11 @@ describe('grouping engine — 混双约束', () => {
     expect(schedule.metrics.mixedViolations).toBe(2);
   });
 
-  it('不开混双：保持原 {a,d}vs{b,c} 平衡行为不受影响', () => {
-    const players = makePlayers([6, 4, 3, 1]); // 期望 {6,1} vs {4,3}
+  it('不开混双：保持原最强弱差最小拆队行为不受影响', () => {
+    const players = makePlayers([6, 4, 3, 1]); // {6,1}=6.0 vs {4,3}=6.8 → 差 0.8
     const settings: EngineSettings = { playType: PlayType.DOUBLES, mode: GroupMode.BALANCED, courtCount: 1, rounds: 1, seed: 1 };
     const schedule = generateSchedule(players, settings);
-    expect(schedule.rounds[0].matches[0].strengthGap).toBe(0);
+    expect(schedule.rounds[0].matches[0].strengthGap).toBe(0.8);
     expect(schedule.metrics.mixedViolations).toBe(0);
   });
 });
@@ -723,5 +738,193 @@ describe('grouping engine — 随机参数矩阵：不变量与公平性', () =>
     const ms = performance.now() - t0;
     assertValid(schedule, players, settings);
     expect(ms).toBeLessThan(3000); // 本机约 350ms，CI/低配机器留足余量
+  });
+});
+
+describe('grouping engine — #6 新增核心能力（混双 12 轮 / 分层策略 / 固搭 / 增量重排 / 墨式真积分）', () => {
+  it('4男4女 2场 12轮混双：混双硬优先，保持 0 违例（不再被搭档去重惩罚拆散）', () => {
+    const M = Gender.MALE;
+    const F = Gender.FEMALE;
+    const players: EnginePlayer[] = [
+      { id: 1, weight: 6.8, gender: M },
+      { id: 2, weight: 4.8, gender: M },
+      { id: 3, weight: 3.2, gender: M },
+      { id: 4, weight: 2.0, gender: M },
+      { id: 5, weight: 6.8, gender: F },
+      { id: 6, weight: 4.8, gender: F },
+      { id: 7, weight: 3.2, gender: F },
+      { id: 8, weight: 2.0, gender: F },
+    ];
+    for (const seed of [1, 7, 19]) {
+      const schedule = generateSchedule(players, {
+        playType: PlayType.DOUBLES,
+        mode: GroupMode.BALANCED,
+        courtCount: 2,
+        rounds: 12,
+        mixedDoubles: true,
+        seed,
+      });
+      assertValid(schedule, players, {
+        playType: PlayType.DOUBLES,
+        mode: GroupMode.BALANCED,
+        courtCount: 2,
+        rounds: 12,
+        mixedDoubles: true,
+      });
+      expect(schedule.metrics.mixedViolations).toBe(0);
+    }
+  });
+
+  it('平衡模式 TIERED vs MIXED_ALL：TIERED 首轮将高手与新手自然分场', () => {
+    // 4 个 L6/L5 (ids 1..4) 与 4 个 L1/L2 (ids 5..8)
+    const players: EnginePlayer[] = [
+      { id: 1, weight: 9.2, gender: Gender.UNKNOWN },
+      { id: 2, weight: 9.2, gender: Gender.UNKNOWN },
+      { id: 3, weight: 6.8, gender: Gender.UNKNOWN },
+      { id: 4, weight: 6.8, gender: Gender.UNKNOWN },
+      { id: 5, weight: 2.0, gender: Gender.UNKNOWN },
+      { id: 6, weight: 2.0, gender: Gender.UNKNOWN },
+      { id: 7, weight: 1.0, gender: Gender.UNKNOWN },
+      { id: 8, weight: 1.0, gender: Gender.UNKNOWN },
+    ];
+    const tiered = generateSchedule(players, {
+      playType: PlayType.DOUBLES,
+      mode: GroupMode.BALANCED,
+      balanceStyle: 'TIERED',
+      courtCount: 2,
+      rounds: 1,
+      seed: 3,
+    });
+    const r1 = tiered.rounds[0];
+    const c1Ids = [...r1.matches[0].teamA.ids, ...r1.matches[0].teamB.ids].sort((a, b) => a - b);
+    const c2Ids = [...r1.matches[1].teamA.ids, ...r1.matches[1].teamB.ids].sort((a, b) => a - b);
+    expect(c1Ids).toEqual([1, 2, 3, 4]);
+    expect(c2Ids).toEqual([5, 6, 7, 8]);
+
+    // MIXED_ALL 允许跨分段自由搭配（至少不会硬锁成同 4 人分层）
+    const mixed = generateSchedule(players, {
+      playType: PlayType.DOUBLES,
+      mode: GroupMode.BALANCED,
+      balanceStyle: 'MIXED_ALL',
+      courtCount: 2,
+      rounds: 4,
+      seed: 3,
+    });
+    assertValid(mixed, players, {
+      playType: PlayType.DOUBLES,
+      mode: GroupMode.BALANCED,
+      balanceStyle: 'MIXED_ALL',
+      courtCount: 2,
+      rounds: 4,
+    });
+  });
+
+  it('lockedPairs：指定固搭在同场出场时始终保持同队', () => {
+    const players = makePlayers([6.8, 4.8, 3.2, 2.0, 4.8, 3.2, 2.0, 1.0]);
+    const schedule = generateSchedule(players, {
+      playType: PlayType.DOUBLES,
+      mode: GroupMode.ROTATION,
+      rotation: RotationKind.AMERICANO,
+      courtCount: 2,
+      rounds: 4,
+      lockedPairs: [
+        [1, 8],
+        [2, 5],
+      ],
+      seed: 5,
+    });
+    for (const r of schedule.rounds) {
+      for (const m of r.matches) {
+        for (const [a, b] of [
+          [1, 8],
+          [2, 5],
+        ]) {
+          const all = [...m.teamA.ids, ...m.teamB.ids];
+          if (all.includes(a) && all.includes(b)) {
+            const sameTeam =
+              (m.teamA.ids.includes(a) && m.teamA.ids.includes(b)) ||
+              (m.teamB.ids.includes(a) && m.teamB.ids.includes(b));
+            expect(sameTeam).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
+  it('增量重排 generateNextRounds + prioritizeLate：迟到第 9 人接续排入并追平出场', () => {
+    const initial8 = makePlayers([4.8, 4.8, 3.2, 3.2, 2.0, 2.0, 2.0, 1.0]);
+    const part1 = generateSchedule(initial8, {
+      playType: PlayType.DOUBLES,
+      mode: GroupMode.BALANCED,
+      courtCount: 2,
+      rounds: 2,
+      seed: 10,
+    });
+    const latePlayer: EnginePlayer = { id: 9, weight: 3.2, gender: Gender.UNKNOWN };
+    const all9 = [...initial8, latePlayer];
+    const history = buildHistoryFromRounds(all9, part1.rounds);
+    expect(history.playedCount[9]).toBe(0);
+
+    const rest = generateNextRounds(
+      all9,
+      {
+        playType: PlayType.DOUBLES,
+        mode: GroupMode.BALANCED,
+        courtCount: 2,
+        rounds: 3,
+        prioritizeLate: true,
+        seed: 10,
+      },
+      history,
+      3,
+    );
+    expect(rest.rounds.map((r) => r.index)).toEqual([3, 4, 5]);
+    // 第 9 位迟到球友在接续的第 3 轮立刻上场（不进轮空）
+    expect(rest.rounds[0].byes).not.toContain(9);
+    // 3 轮内均能上场，总计 2..3 次
+    const lateApps = rest.rounds.filter((r) =>
+      r.matches.some((m) => m.teamA.ids.includes(9) || m.teamB.ids.includes(9)),
+    ).length;
+    expect(lateApps).toBe(3);
+  });
+
+  it('墨式带 standings 时场内 4 人按积分强弱拆队（即便静态权重与积分反序）', () => {
+    // 静态权重全是 3.2，但积分明显分档 [100, 80, 60, 40] -> 期望 {1,4} vs {2,3}
+    const players = makePlayers([3.2, 3.2, 3.2, 3.2]);
+    const standings = { 1: 100, 2: 80, 3: 60, 4: 40 };
+    const schedule = generateSchedule(players, {
+      playType: PlayType.DOUBLES,
+      mode: GroupMode.ROTATION,
+      rotation: RotationKind.MEXICANO,
+      courtCount: 1,
+      rounds: 1,
+      standings,
+      seed: 1,
+    });
+    const m = schedule.rounds[0].matches[0];
+    const teamPairs = [m.teamA.ids.sort((a, b) => a - b), m.teamB.ids.sort((a, b) => a - b)];
+    expect(teamPairs).toContainEqual([1, 4]);
+    expect(teamPairs).toContainEqual([2, 3]);
+  });
+
+  it('边界校验：重复 player.id 抛错，小数/负数轮数与场地数安全处理', () => {
+    expect(() =>
+      generateSchedule(
+        [
+          { id: 1, weight: 2, gender: Gender.UNKNOWN },
+          { id: 1, weight: 3, gender: Gender.UNKNOWN },
+        ],
+        { playType: PlayType.SINGLES, mode: GroupMode.BALANCED, courtCount: 1, rounds: 1 },
+      ),
+    ).toThrow(/duplicate/i);
+
+    const neg = generateSchedule(makePlayers([2, 2, 2, 2]), {
+      playType: PlayType.DOUBLES,
+      mode: GroupMode.BALANCED,
+      courtCount: -1,
+      rounds: 2.7,
+    });
+    expect(neg.rounds).toHaveLength(2);
+    expect(neg.metrics.totalMatches).toBe(0);
   });
 });

@@ -1,8 +1,6 @@
 import Taro from '@tarojs/taro';
 
-// 计分草稿：+1/−1 过程中的比分实时落到本地缓存，锁屏、小程序被系统回收、
-// 页面 onShow 重新拉取都不会丢未提交的比分；提交成功或该局已被他人确认后清除。
-// 草稿按 matchId 存放在同一个 key 下，超过 24 小时视为过期，读写时顺手清理。
+// 计分草稿：+1/−1 过程中的比分实时落到本地缓存，读写均包 try/catch 防止缓存满或脏数据抛未捕获异常。
 
 const STORAGE_KEY = 'badminton_score_drafts';
 const DRAFT_TTL_MS = 24 * 60 * 60 * 1000;
@@ -28,13 +26,17 @@ function isValidDraft(v: unknown, now: number): v is ScoreDraft {
 
 /** 读取全部草稿并剔除过期/脏数据 */
 function readAll(now: number): DraftMap {
-  const raw: unknown = Taro.getStorageSync(STORAGE_KEY);
-  if (!raw || typeof raw !== 'object') return {};
-  const alive: DraftMap = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (isValidDraft(value, now)) alive[key] = value;
+  try {
+    const raw: unknown = Taro.getStorageSync(STORAGE_KEY);
+    if (!raw || typeof raw !== 'object') return {};
+    const alive: DraftMap = {};
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (isValidDraft(value, now)) alive[key] = value;
+    }
+    return alive;
+  } catch {
+    return {};
   }
-  return alive;
 }
 
 export function loadScoreDraft(matchId: number | string, now = Date.now()): ScoreDraft | null {
@@ -47,13 +49,21 @@ export function saveScoreDraft(
   scoreB: number,
   now = Date.now(),
 ): void {
-  const map = readAll(now);
-  map[String(matchId)] = { scoreA, scoreB, savedAt: now };
-  Taro.setStorageSync(STORAGE_KEY, map);
+  try {
+    const map = readAll(now);
+    map[String(matchId)] = { scoreA, scoreB, savedAt: now };
+    Taro.setStorageSync(STORAGE_KEY, map);
+  } catch {
+    // 存储配额满等环境异常时静默降级，不阻塞计分操作
+  }
 }
 
 export function clearScoreDraft(matchId: number | string, now = Date.now()): void {
-  const map = readAll(now);
-  delete map[String(matchId)];
-  Taro.setStorageSync(STORAGE_KEY, map);
+  try {
+    const map = readAll(now);
+    delete map[String(matchId)];
+    Taro.setStorageSync(STORAGE_KEY, map);
+  } catch {
+    // 清理异常不阻塞提交后跳转
+  }
 }

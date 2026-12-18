@@ -28,7 +28,7 @@
     }
   }
   &__sep {
-    font-size: 10px;
+    font-size: 12px;
     color: #cdd5d0;
     margin: 0 5px;
   }
@@ -46,44 +46,8 @@
   &__scroll-pad {
     height: 24px;
   }
-
-  /* 步骤标题 */
-  .gp-step-head {
-    margin-bottom: 12px;
-
-    &__t {
-      display: block;
-      font-size: 17px;
-      font-weight: 700;
-      color: var(--c-text);
-    }
-    &__hint {
-      display: block;
-      font-size: 12px;
-      color: var(--c-text-3);
-      margin-top: 4px;
-    }
-  }
-
-  /* 步骤说明 / 提示小字 */
-  .gp-note {
-    display: block;
-    margin-top: 10px;
-    font-size: 12px;
-    line-height: 1.6;
-    color: var(--c-text-3);
-  }
-  .gp-desc {
-    margin-top: 12px;
-    padding: 12px 14px;
-    background: #eef6f0;
-    border-radius: 12px;
-
-    &__txt {
-      font-size: 13px;
-      line-height: 1.6;
-      color: var(--c-primary-deep);
-    }
+  &__picker {
+    flex: 1;
   }
 
   &__field {
@@ -93,9 +57,15 @@
     margin-bottom: 12px;
   }
   &__label {
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--c-text-3);
+
+    &--mt {
+      display: block;
+      margin-top: 12px;
+      margin-bottom: 6px;
+    }
   }
 
   /* 生成入口空态 */
@@ -117,6 +87,147 @@
   }
   &__bar-r {
     flex: 1.4;
+  }
+}
+
+/* 步骤标题（顶层定义，不再嵌套在不存在的 .gp 下） */
+.gp-step-head {
+  margin-bottom: 12px;
+
+  &__t {
+    display: block;
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--c-text);
+  }
+  &__hint {
+    display: block;
+    font-size: 12px;
+    color: var(--c-text-3);
+    margin-top: 4px;
+  }
+}
+
+.gp-note {
+  display: block;
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--c-text-3);
+}
+.gp-desc {
+  margin-top: 12px;
+  padding: 12px 14px;
+  background: #eef6f0;
+  border-radius: 12px;
+
+  &__txt {
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--c-primary-deep);
+  }
+}
+
+/* 已继承现场参数折叠摘要 */
+.gp-inherit {
+  background: var(--c-card);
+  border: 1px solid var(--c-border);
+  border-radius: 12px;
+  padding: 10px 13px;
+  margin-bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+
+  &__main {
+    flex: 1;
+    min-width: 0;
+  }
+  &__title {
+    display: block;
+    font-size: 12px;
+    color: var(--c-text-3);
+  }
+  &__val {
+    display: block;
+    margin-top: 2px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--c-text);
+  }
+  &__act {
+    flex-shrink: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--c-primary-text);
+  }
+  &__panel {
+    background: var(--c-card);
+    border-radius: 12px;
+    padding: 12px;
+    margin-bottom: 14px;
+    border: 1px solid var(--c-border-2);
+  }
+}
+
+/* 固搭选人 */
+.gp-locks {
+  margin-top: 12px;
+  background: var(--c-card);
+  border: 1px solid var(--c-border);
+  border-radius: 12px;
+  padding: 10px 13px;
+
+  &__head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  &__title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--c-text);
+  }
+  &__act {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--c-primary-text);
+  }
+  &__body {
+    margin-top: 10px;
+  }
+  &__hint {
+    display: block;
+    font-size: 12px;
+    color: var(--c-text-3);
+    margin-bottom: 8px;
+  }
+  &__chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  &__chip {
+    padding: 6px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--c-border);
+    background: var(--c-bg);
+    font-size: 12px;
+    color: var(--c-text-2);
+
+    &--pick {
+      border-color: var(--c-primary);
+      background: var(--c-success-bg);
+      color: var(--c-primary-text);
+      font-weight: 600;
+    }
+    &--on {
+      border-color: var(--c-primary);
+      background: var(--c-primary);
+      color: #fff;
+      font-weight: 600;
+    }
   }
 }
 
@@ -154,7 +265,7 @@
     text-overflow: ellipsis;
   }
   &__guest {
-    font-size: 9px;
+    font-size: 12px;
     color: var(--c-warn);
     background: var(--c-warn-bg);
     padding: 0 5px;
@@ -169,7 +280,7 @@
     border-radius: 50%;
     background: var(--c-primary);
     color: #fff;
-    font-size: 10px;
+    font-size: 12px;
     line-height: 16px;
     text-align: center;
   }
@@ -237,7 +348,7 @@
     }
   }
   &__sub {
-    font-size: 9px;
+    font-size: 12px;
     font-weight: 700;
     opacity: 0.8;
   }
@@ -258,7 +369,7 @@
 
   &__k {
     display: block;
-    font-size: 9px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--c-text-4);
   }
@@ -306,7 +417,7 @@
     color: var(--c-primary-deep);
   }
   &__k {
-    font-size: 9px;
+    font-size: 12px;
     font-weight: 500;
     color: #5b8a6e;
     margin-top: 1px;
@@ -358,7 +469,7 @@
     color: var(--c-text);
   }
   &__hint {
-    font-size: 10px;
+    font-size: 12px;
     color: var(--c-primary);
   }
 }
@@ -461,13 +572,13 @@
   &__tag {
     background: var(--c-warn-bg);
     color: var(--c-warn);
-    font-size: 9px;
+    font-size: 12px;
     font-weight: 600;
     padding: 2px 7px;
     border-radius: 6px;
   }
   &__txt {
-    font-size: 10px;
+    font-size: 12px;
     color: var(--c-text-3);
   }
   &__list {
@@ -492,7 +603,7 @@
     }
   }
   &__name {
-    font-size: 10px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--c-text-2);
   }

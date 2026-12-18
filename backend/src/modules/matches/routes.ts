@@ -5,6 +5,7 @@ import { currentUserId } from '../../plugins/auth';
 import {
   finishActivity,
   getBoard,
+  getBoardVersion,
   getSummary,
   rejoinParticipant,
   scoreMatch,
@@ -26,6 +27,12 @@ export default async function matchRoutes(app: FastifyInstance) {
   app.get('/activities/:id/board', { preHandler: app.authenticate }, async (req) => {
     const { id } = ActIdParam.parse(req.params);
     return ok(await getBoard(app.prisma, id));
+  });
+
+  // 轻量看板版本号（<200B，供自动同步轮询）
+  app.get('/activities/:id/board/version', { preHandler: app.authenticate }, async (req) => {
+    const { id } = ActIdParam.parse(req.params);
+    return ok(await getBoardVersion(app.prisma, id));
   });
 
   // 结算（今日榜 + MVP）

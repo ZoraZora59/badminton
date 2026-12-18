@@ -179,6 +179,16 @@
 }
 
 /* 时间 picker 单元格 */
+.picker-wrap {
+  &--date {
+    flex: 1;
+    min-width: 0;
+  }
+  &--time {
+    flex-shrink: 0;
+  }
+}
+
 .picker-cell {
   height: 44px;
   background: var(--c-card);
@@ -275,7 +285,7 @@
     }
   }
   &__sub {
-    font-size: 9px;
+    font-size: 12px;
     font-weight: 600;
     opacity: 0.78;
   }

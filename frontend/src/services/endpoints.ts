@@ -2,6 +2,7 @@ import type {
   ActivityStatus,
   ActivityVM,
   AddGuestReq,
+  BoardVersionVM,
   BoardVM,
   CheckinListVM,
   CheckinReq,
@@ -10,7 +11,9 @@ import type {
   GroupingScheduleVM,
   LoginResp,
   MatchVM,
+  NextRoundReq,
   ParticipantVM,
+  ReplanGroupingReq,
   SignupVM,
   SummaryVM,
   UpdateActivityReq,
@@ -29,7 +32,6 @@ export const api = {
   // 用户
   getMe: () => http.get<UserVM>('/users/me'),
   updateMe: (body: UpdateProfileReq) => http.patch<UserVM>('/users/me', body),
-  getUser: (id: number) => http.get<UserVM>(`/users/${id}`),
   getUserStats: (id: number) => http.get<UserStatsVM>(`/users/${id}/stats`),
 
   // 活动
@@ -70,9 +72,14 @@ export const api = {
     http.post<GroupingScheduleVM>(`/activities/${id}/grouping/preview`, body),
   confirmGrouping: (id: number, schedule: GroupingScheduleVM) =>
     http.post<BoardVM>(`/activities/${id}/grouping/confirm`, { schedule }),
+  replanGrouping: (id: number, body: ReplanGroupingReq) =>
+    http.post<BoardVM>(`/activities/${id}/grouping/replan`, body),
+  nextRoundGrouping: (id: number, body: NextRoundReq) =>
+    http.post<BoardVM>(`/activities/${id}/grouping/next-round`, body),
 
   // 看板 / 计分 / 结算
   getBoard: (id: number) => http.get<BoardVM>(`/activities/${id}/board`),
+  getBoardVersion: (id: number) => http.get<BoardVersionVM>(`/activities/${id}/board/version`),
   getSummary: (id: number) => http.get<SummaryVM>(`/activities/${id}/summary`),
   finishActivity: (id: number) => http.post<{ finished: boolean }>(`/activities/${id}/finish`),
   score: (matchId: number, scoreA: number, scoreB: number) =>

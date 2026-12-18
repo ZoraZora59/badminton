@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { cleanRemark, fmtRange, fmtCardTime, greetingText } from '../src/utils/format';
+import { cleanRemark, fmtRange, fmtCardTime, greetingText, initial } from '../src/utils/format';
 
 // ---------------------------------------------------------------------------
 // cleanRemark：「v1 不碰钱」红线在展示层的唯一防线。
@@ -67,12 +67,24 @@ describe('cleanRemark 红线护栏', () => {
     expect(cleanRemark(null)).toBe('');
   });
 
-  it('现状锁定：「结算」「价格」不在 REDLINE_RE 匹配集内，不会被剔除', () => {
-    // 与直觉不符但按实现现状锁定：REDLINE_RE 只含「现场结」「算账」，
-    // 「结算」「价格」两词单独出现均不命中任何分支。若产品要求把它们
-    // 纳入红线，应改 format.ts 的 REDLINE_RE 并同步更新本用例。
-    expect(cleanRemark('活动结束后结算')).toBe('活动结束后结算。');
-    expect(cleanRemark('球票价格另议')).toBe('球票价格另议。');
+  it('新增红线词：支付 / 结算 / 价格 / 收款 / ¥ 与 AA 词边界（不误伤 Aaron / SaaS）', () => {
+    expect(cleanRemark('活动结束后结算')).toBe('');
+    expect(cleanRemark('球票价格另议')).toBe('');
+    expect(cleanRemark('现场支付即可')).toBe('');
+    expect(cleanRemark('请找管理员收款')).toBe('');
+    expect(cleanRemark('¥30')).toBe('');
+    expect(cleanRemark('欢迎 Aaron，一起打球')).toBe('欢迎 Aaron，一起打球。');
+    expect(cleanRemark('SaaS 球友交流群')).toBe('SaaS 球友交流群。');
+  });
+});
+
+describe('initial 头像首字提取', () => {
+  it('正常中文/英文与 emoji 代理对不被截断成乱码', () => {
+    expect(initial('小明')).toBe('小');
+    expect(initial('  Alex')).toBe('A');
+    expect(initial('🏸小明')).toBe('🏸');
+    expect(initial('   ')).toBe('?');
+    expect(initial('')).toBe('?');
   });
 });
 

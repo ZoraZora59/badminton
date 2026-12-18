@@ -506,6 +506,32 @@ function GuestActions(props: {
   const finished = act.status === ActivityStatus.FINISHED;
   const ongoing = act.status === ActivityStatus.ONGOING;
 
+  const confirmLeave = async () => {
+    if (busy) return;
+    const res = await Taro.showModal({
+      title: '确认请假',
+      content: '请假后将让出正选名额，若有候补球友会自动补上。确定要请假吗？',
+      cancelText: '再想想',
+      confirmText: '确定请假',
+      confirmColor: '#16A34A',
+    });
+    if (!res.confirm) return;
+    run(() => api.leave(id));
+  };
+
+  const confirmCancelSignup = async () => {
+    if (busy) return;
+    const res = await Taro.showModal({
+      title: '确认取消报名',
+      content: '取消后你的名额会立刻释放给候补球友，确定取消报名吗？',
+      cancelText: '再想想',
+      confirmText: '取消报名',
+      confirmColor: '#E64340',
+    });
+    if (!res.confirm) return;
+    run(() => api.cancelSignup(id));
+  };
+
   if (cancelled) {
     return (
       <View className="act__bar">
@@ -569,8 +595,8 @@ function GuestActions(props: {
         )}
         {/* 次操作 */}
         <View className="act__bar-row">
-          <PrimaryButton text="请假" variant="outline" disabled={busy} onClick={() => run(() => api.leave(id))} />
-          <PrimaryButton text="取消报名" variant="outline" disabled={busy} onClick={() => run(() => api.cancelSignup(id))} />
+          <PrimaryButton text="请假" variant="outline" disabled={busy} onClick={confirmLeave} />
+          <PrimaryButton text="取消报名" variant="outline" disabled={busy} onClick={confirmCancelSignup} />
           <PrimaryButton
             text="+1 带人"
             variant="outline"

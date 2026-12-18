@@ -47,12 +47,12 @@
   }
 
   &__txt {
-    font-size: 10px;
+    font-size: 12px;
     line-height: 1.2;
-    color: var(--c-text-4, #9aa0a6);
+    color: var(--c-text-3, #525c64);
 
     &--on {
-      color: var(--c-primary, #16a34a);
+      color: var(--c-primary-text, #0b6e35);
       font-weight: 600;
     }
   }

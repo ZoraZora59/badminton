@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { View, Text, Input, Button } from '@tarojs/components';
+import { View, Text, Input, Button, Form } from '@tarojs/components';
 import Taro from '@tarojs/taro';
 import { Gender } from '@badminton/shared';
 import Avatar from '../Avatar';
@@ -83,18 +83,23 @@ export default function ProfileSheet({
   };
 
   const valid = n.trim().length > 0;
-  const submit = async () => {
+  const doSave = async (nick: string) => {
     if (saving) return;
-    if (!valid) {
+    if (!nick.trim()) {
       Taro.showToast({ title: '写个名字，球友才认得出你', icon: 'none' });
       return;
     }
     setSaving(true);
     try {
-      await onConfirm({ nickname: n.trim(), avatarUrl: av, gender: g });
+      await onConfirm({ nickname: nick.trim(), avatarUrl: av, gender: g });
     } finally {
       setSaving(false);
     }
+  };
+  const handleFormSubmit = (e: { detail?: { value?: { nickname?: string } } }) => {
+    const formNick = typeof e?.detail?.value?.nickname === 'string' ? e.detail.value.nickname : n;
+    if (formNick !== n) setN(formNick);
+    void doSave(formNick || n);
   };
 
   const headName = n.trim() || PLACEHOLDER_NICK;
@@ -123,43 +128,47 @@ export default function ProfileSheet({
           <Text className="ps__avatar-tip">点头像用微信头像</Text>
         </View>
 
-        {/* 昵称（微信 nickname 填充） */}
-        <View className="ps__field">
-          <Text className="ps__label">昵称</Text>
-          <Input
-            className="ps__input"
-            type="nickname"
-            value={n}
-            placeholder="点此使用微信昵称"
-            placeholderClass="ps__ph"
-            maxlength={20}
-            onInput={(e) => setN(e.detail.value)}
-            onBlur={(e) => setN(e.detail.value)}
-          />
-        </View>
-
-        {/* 性别（混双配队要用，不填按不限） */}
-        <View className="ps__field">
-          <Text className="ps__label">性别</Text>
-          <View className="seg">
-            {GENDERS.map((x) => (
-              <View
-                key={x.key}
-                className={`seg__item ${g === x.key ? 'seg__item--on' : ''}`}
-                onClick={() => setG(x.key)}
-              >
-                {x.label}
-              </View>
-            ))}
+        <Form onSubmit={handleFormSubmit}>
+          {/* 昵称（微信 nickname 填充，包进 Form 确保原生推荐昵称在提交时可读） */}
+          <View className="ps__field">
+            <Text className="ps__label">昵称</Text>
+            <Input
+              className="ps__input"
+              name="nickname"
+              type="nickname"
+              value={n}
+              placeholder="点此使用微信昵称"
+              placeholderClass="ps__ph"
+              maxlength={20}
+              onInput={(e) => setN(e.detail.value)}
+              onBlur={(e) => setN(e.detail.value)}
+            />
           </View>
-        </View>
 
-        <View
-          className={`bm-sheet__confirm ${valid && !saving ? '' : 'bm-sheet__confirm--disabled'}`}
-          onClick={submit}
-        >
-          {saving ? '保存中…' : confirmText}
-        </View>
+          {/* 性别（混双配队要用，不填按不限） */}
+          <View className="ps__field">
+            <Text className="ps__label">性别</Text>
+            <View className="seg">
+              {GENDERS.map((x) => (
+                <View
+                  key={x.key}
+                  className={`seg__item ${g === x.key ? 'seg__item--on' : ''}`}
+                  onClick={() => setG(x.key)}
+                >
+                  {x.label}
+                </View>
+              ))}
+            </View>
+          </View>
+
+          <Button
+            formType="submit"
+            disabled={saving}
+            className={`bm-sheet__confirm ${valid && !saving ? '' : 'bm-sheet__confirm--disabled'}`}
+          >
+            {saving ? '保存中…' : confirmText}
+          </Button>
+        </Form>
         <View className="ps__skip" onClick={() => !saving && onSkip()}>
           {skipText}
         </View>

@@ -4,6 +4,7 @@ page {
   --c-primary: #16a34a;
   --c-primary-dark: #0b5e34;
   --c-primary-deep: #0b7a3b;
+  --c-primary-text: #0b6e35;
   --c-accent: #d7f26b;
   --c-accent-soft: rgba(215, 242, 107, 0.22);
 
@@ -11,12 +12,12 @@ page {
   --c-bg: #f5f8f4;
   --c-card: #ffffff;
 
-  /* 文本 */
+  /* 文本（辅助色加深至 WCAG >= 4.5:1） */
   --c-text: #15201a;
-  --c-text-2: #5b6b61;
-  --c-text-3: #80878f;
-  --c-text-4: #9aa0a6;
-  --c-text-disabled: #b6bcb8;
+  --c-text-2: #4a5950;
+  --c-text-3: #525c64;
+  --c-text-4: #616b73;
+  --c-text-disabled: #8f9692;
 
   /* 线 / 浅底 */
   --c-border: #e8ece9;
@@ -24,7 +25,7 @@ page {
   --c-success-bg: #e6f4ec;
 
   /* 状态色 */
-  --c-warn: #cc8a4a;
+  --c-warn: #9a5d1f;
   --c-warn-bg: #fdf0e3;
 
   /* 渐变头部 */

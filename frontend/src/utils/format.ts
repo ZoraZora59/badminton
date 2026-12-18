@@ -64,23 +64,10 @@ export function playTypeText(p: PlayType): string {
   return p === PlayType.DOUBLES ? '双打' : '单打';
 }
 
-/** 头像首字 */
+/** 头像首字（按 Unicode 码点截取，避免 emoji 昵称切半成代理对乱码） */
 export function initial(name: string): string {
-  return name ? name.trim().slice(0, 1) : '?';
+  const trimmed = name ? name.trim() : '';
+  return Array.from(trimmed)[0] ?? '?';
 }
 
-/**
- * 红线护栏（不碰钱）：剔除备注里含「AA / 费用 / 付款 / 现场结 / 收费 / 元/人」等
- * 暗示付款的小句，保证「小程序内不出现红线文案」——即便历史/线上脏数据仍含 AA，
- * 展示层也不会渲染。按中文标点切句，仅丢弃命中红线的小句，保留其余正常内容。
- */
-const REDLINE_RE = /AA|现场结|费用|付款|收费|算账|凑钱|￥|元\s*\/\s*人|人均.*?元/i;
-export function cleanRemark(remark?: string | null): string {
-  if (!remark) return '';
-  const clauses = remark
-    .split(/[，,。；;、\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .filter((c) => !REDLINE_RE.test(c));
-  return clauses.length ? `${clauses.join('，')}。` : '';
-}
+export { REDLINE_RE, cleanRemark } from '@badminton/shared';
