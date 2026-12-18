@@ -13,5 +13,7 @@ export function toParticipantVM(p: Participant & { user?: User | null }): Partic
     level: p.level as SkillLevel,
     gender: p.gender as Gender,
     broughtBySignupId: p.broughtBySignupId ?? null,
+    rating: p.isGuest ? null : (p.user?.rating ?? null),
+    ratedGames: p.isGuest ? 0 : (p.user?.ratedGames ?? 0),
   };
 }

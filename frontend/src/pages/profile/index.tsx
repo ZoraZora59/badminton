@@ -1,7 +1,7 @@
 import { useState, useCallback } from 'react';
 import { View, Text, ScrollView, Button } from '@tarojs/components';
 import Taro, { useRouter, useDidShow, useShareAppMessage, useShareTimeline } from '@tarojs/taro';
-import { levelLabel, type PartnerSummaryVM, type UserStatsVM } from '@badminton/shared';
+import { displayUserRating, levelLabel, type PartnerSummaryVM, type UserStatsVM } from '@badminton/shared';
 import { api } from '../../services/endpoints';
 import { ensureLogin } from '../../services/auth';
 import { toastError } from '../../services/api';
@@ -26,6 +26,16 @@ export default function Profile() {
   const [loaded, setLoaded] = useState(false);
   const [showRecent, setShowRecent] = useState(false);
 
+  const explainRating = useCallback(() => {
+    const games = stats?.user.ratedGames ?? 0;
+    const baseTip = games > 0 ? `已统计 ${games} 局智能平衡有效对局` : '暂无智能平衡有效对局，当前为同级基准分';
+    Taro.showModal({
+      title: '天梯分',
+      content: `${baseTip}。仅统计智能平衡完整完赛局（单双打共用），分组时仅在同级 L1–L6 内微调强弱，不跨级反转。`,
+      showCancel: false,
+      confirmText: '知道了',
+    });
+  }, [stats?.user.ratedGames]);
   const explainPartner = useCallback(() => {
     Taro.showModal({
       title: '最佳搭档',
@@ -109,8 +119,15 @@ export default function Profile() {
           <View className="profile__id">
             <Text className="profile__name">{user?.nickname ?? '—'}</Text>
             {user ? (
-              <View className="profile__level">
-                <Text className="profile__level-txt">{levelLabel(user.defaultLevel)}</Text>
+              <View className="profile__badges">
+                <View className="profile__level">
+                  <Text className="profile__level-txt">{levelLabel(user.defaultLevel)}</Text>
+                </View>
+                <View className="profile__rating" onClick={explainRating}>
+                  <Text className="profile__rating-txt num">
+                    天梯 {displayUserRating(user.defaultLevel, user.rating)}
+                  </Text>
+                </View>
               </View>
             ) : null}
           </View>

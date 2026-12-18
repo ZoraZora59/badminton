@@ -242,6 +242,9 @@ export default function Checkin() {
     const level = draft[s.id]?.level ?? s.perGameLevel ?? s.user.defaultLevel ?? DEFAULT_LEVEL;
     const isHost = activity != null && s.user.id === activity.hostId;
     const guessed = isDefaultLevel(s);
+    const ratedSub =
+      (s.user.ratedGames ?? 0) > 0 && s.user.rating != null ? `天梯 ${s.user.rating}` : '';
+    const subText = [isHost ? '局长' : '', ratedSub].filter(Boolean).join(' · ');
 
     return (
       <View key={s.id} className={`ck-row ${isLeave ? 'ck-row--off' : ''}`}>
@@ -261,7 +264,7 @@ export default function Checkin() {
               <Text className="ck-row__name">{s.user.nickname}</Text>
               {s.plusOne > 0 ? <Tag text={`带${s.plusOne}人`} tone="accent" /> : null}
             </View>
-            {isHost ? <Text className="ck-row__sub">局长</Text> : null}
+            {subText ? <Text className="ck-row__sub num">{subText}</Text> : null}
           </View>
         </View>
         {isLeave ? (

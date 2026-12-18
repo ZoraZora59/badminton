@@ -1,7 +1,8 @@
 import type { Activity, PrismaClient, User } from '@prisma/client';
 import type { ActivityVM, ActivityShareCardVM, CreateActivityReq, UpdateActivityReq } from '@badminton/shared';
-import { ActivityStatus, SignupStatus } from '@badminton/shared';
+import { ActivityStatus, GroupMode, MatchStatus, SignupStatus } from '@badminton/shared';
 import { Errors } from '../../lib/errors';
+import { recomputeAllRatings } from '../rating/service';
 import { ActivityCounts, toActivityVM, toShareCardVM } from './mapper';
 
 const hostInclude = { host: true } as const;
@@ -196,8 +197,19 @@ export async function updateActivity(
 }
 
 export async function cancelActivity(prisma: PrismaClient, id: number, userId: number): Promise<ActivityVM> {
-  await assertHost(prisma, id, userId);
+  const activity = await assertHost(prisma, id, userId);
   await prisma.activity.update({ where: { id }, data: { status: ActivityStatus.CANCELLED } });
+  if ((activity.status as ActivityStatus) !== ActivityStatus.CANCELLED) {
+    const ratedCount = await prisma.match.count({
+      where: {
+        status: MatchStatus.FINISHED,
+        round: { activityId: id, mode: GroupMode.BALANCED },
+      },
+    });
+    if (ratedCount > 0) {
+      await recomputeAllRatings(prisma);
+    }
+  }
   return getActivity(prisma, id, userId);
 }
 

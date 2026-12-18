@@ -41,6 +41,12 @@
     font-weight: 700;
     color: #fff;
   }
+  &__hero-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
   &__hero-badge {
     width: fit-content;
     padding: 3px 10px;
@@ -51,6 +57,17 @@
     font-size: 12px;
     font-weight: 600;
     color: #eaffb0;
+  }
+  &__hero-rating {
+    width: fit-content;
+    padding: 3px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.16);
+  }
+  &__hero-rating-txt {
+    font-size: 12px;
+    font-weight: 600;
+    color: #fff;
   }
 
   /* ===== 内容区 ===== */

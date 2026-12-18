@@ -9,6 +9,8 @@ export function toUserVM(user: User): UserVM {
     avatarUrl: user.avatarUrl,
     gender: user.gender as Gender,
     defaultLevel: user.defaultLevel as SkillLevel,
+    rating: user.rating ?? null,
+    ratedGames: user.ratedGames ?? 0,
     createdAt: user.createdAt.toISOString(),
   };
 }

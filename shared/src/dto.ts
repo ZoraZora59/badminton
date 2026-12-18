@@ -25,6 +25,10 @@ export interface UserVM {
   avatarUrl: string;
   gender: Gender;
   defaultLevel: SkillLevel;
+  /** 当前天梯分（null = 暂无已计入的智能平衡完赛局） */
+  rating?: number | null;
+  /** 已计入天梯分的有效对局数 */
+  ratedGames?: number;
   createdAt: string; // ISO，UTC
 }
 
@@ -153,6 +157,10 @@ export interface ParticipantVM {
   gender: Gender;
   /** 该 Guest 由某条报名的「+1 带人」物化而来；null = 局长现场加的散客 */
   broughtBySignupId: number | null;
+  /** 当前天梯分（Guest 恒为 null） */
+  rating?: number | null;
+  /** 已计入天梯分的有效对局数（Guest 恒为 0） */
+  ratedGames?: number;
 }
 
 /** POST /activities/:id/participants —— 加临时球友 */
@@ -197,6 +205,8 @@ export interface GroupingSettings {
   lockedPairs?: [number, number][];
   /** 动态重排时优先安排迟到/累计出场少的球友 */
   prioritizeLate?: boolean;
+  /** 智能平衡模式下是否在同级内结合天梯分微调（默认 true；轮转模式忽略） */
+  useLadder?: boolean;
   /** 确定性随机种子（测试/重排用） */
   seed?: number;
 }
@@ -212,6 +222,8 @@ export interface ReplanGroupingReq {
   lockedPairs?: [number, number][];
   balanceStyle?: BalanceStyle;
   prioritizeLate?: boolean;
+  /** 智能平衡模式下是否在同级内结合天梯分微调（默认 true；轮转模式忽略） */
+  useLadder?: boolean;
   seed?: number;
 }
 
@@ -222,6 +234,8 @@ export interface NextRoundReq {
   lockedPairs?: [number, number][];
   balanceStyle?: BalanceStyle;
   prioritizeLate?: boolean;
+  /** 智能平衡模式下是否在同级内结合天梯分微调（默认 true；轮转模式忽略） */
+  useLadder?: boolean;
   seed?: number;
 }
 

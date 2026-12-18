@@ -18,6 +18,7 @@ import {
   RotationKind,
   SkillLevel,
   Team,
+  ladderEffectiveWeight,
   playerEffectiveWeight,
 } from '@badminton/shared';
 import { Errors } from '../../lib/errors';
@@ -37,11 +38,24 @@ function perCourtOf(playType: PlayType) {
 }
 
 function toEnginePlayers(
-  parts: Array<{ id: number; level: string; gender: string }>,
+  parts: Array<{
+    id: number;
+    level: string;
+    gender: string;
+    isGuest: boolean;
+    user?: { rating: number | null; ratedGames: number } | null;
+  }>,
+  useLadder = false,
 ): EnginePlayer[] {
   return parts.map((p) => ({
     id: p.id,
-    weight: playerEffectiveWeight(p.level as SkillLevel, 0),
+    weight: useLadder
+      ? ladderEffectiveWeight(
+          p.level as SkillLevel,
+          p.isGuest ? null : (p.user?.rating ?? null),
+          p.isGuest ? 0 : (p.user?.ratedGames ?? 0),
+        )
+      : playerEffectiveWeight(p.level as SkillLevel, 0),
     gender: p.gender as Gender,
   }));
 }
@@ -128,7 +142,8 @@ export async function previewGrouping(
   if (parts.length < perCourt) throw Errors.badRequest(`参赛者不足，至少需要 ${perCourt} 人`);
   if (req.mode === GroupMode.ROTATION && !req.rotation) throw Errors.badRequest('轮转模式需指定 americano/mexicano');
 
-  const players = toEnginePlayers(parts);
+  const useLadder = req.mode === GroupMode.BALANCED && req.useLadder !== false;
+  const players = toEnginePlayers(parts, useLadder);
   const balanceStyle: BalanceStyle = req.balanceStyle ?? 'TIERED';
 
   const schedule = generateSchedule(players, {
@@ -155,6 +170,7 @@ export async function previewGrouping(
     balanceStyle,
     lockedPairs: req.lockedPairs,
     prioritizeLate: req.prioritizeLate,
+    useLadder,
     seed: req.seed,
   };
   return engineToScheduleVM(schedule, settings, pmap);
@@ -173,8 +189,29 @@ export async function confirmGrouping(
   const activity = await prisma.activity.findUnique({ where: { id: activityId } });
   if (!activity) throw Errors.notFound('活动不存在');
   if (activity.hostId !== hostId) throw Errors.forbidden('仅局长可确认分组');
+  if (activity.status === ActivityStatus.CANCELLED || activity.status === ActivityStatus.FINISHED) {
+    throw Errors.conflict('活动已结束或已取消，无法确认分组');
+  }
+
+  const pidSet = new Set<number>();
+  for (const r of schedule.rounds) {
+    for (const id of r.byeParticipantIds) pidSet.add(id);
+    for (const m of r.matches) {
+      for (const p of m.teamA.participants) pidSet.add(p.id);
+      for (const p of m.teamB.participants) pidSet.add(p.id);
+    }
+  }
+  const allPids = [...pidSet];
 
   await prisma.$transaction(async (tx) => {
+    if (allPids.length > 0) {
+      const validCount = await tx.participant.count({
+        where: { activityId, id: { in: allPids } },
+      });
+      if (validCount !== allPids.length) {
+        throw Errors.badRequest('赛程包含不属于本活动的参赛者');
+      }
+    }
     const scoredCount = await tx.match.count({
       where: { round: { activityId }, status: MatchStatus.FINISHED },
     });
@@ -264,8 +301,9 @@ export async function replanRemainingRounds(
   const perCourt = perCourtOf(playType);
   if (activeParts.length < perCourt) throw Errors.badRequest(`参赛者不足，至少需要 ${perCourt} 人`);
 
-  const activePlayers = toEnginePlayers(activeParts);
-  const allHistoryPlayers = toEnginePlayers(allParts);
+  const useLadder = mode === GroupMode.BALANCED && req.useLadder !== false;
+  const activePlayers = toEnginePlayers(activeParts, useLadder);
+  const allHistoryPlayers = toEnginePlayers(allParts, useLadder);
   const history = buildHistoryFromRounds(allHistoryPlayers, dbRoundsToEngineRounds(lockedRounds));
   const standings =
     mode === GroupMode.ROTATION && rotation === RotationKind.MEXICANO ? buildLiveStandings(lockedRounds) : undefined;
@@ -280,6 +318,7 @@ export async function replanRemainingRounds(
     balanceStyle: req.balanceStyle ?? 'TIERED',
     lockedPairs: req.lockedPairs,
     prioritizeLate: req.prioritizeLate ?? true,
+    useLadder,
     seed: req.seed ?? Date.now() % 100000,
   };
 
@@ -345,8 +384,9 @@ export async function appendNextRounds(
   const perCourt = perCourtOf(playType);
   if (activeParts.length < perCourt) throw Errors.badRequest(`参赛者不足，至少需要 ${perCourt} 人`);
 
-  const activePlayers = toEnginePlayers(activeParts);
-  const allHistoryPlayers = toEnginePlayers(allParts);
+  const useLadder = mode === GroupMode.BALANCED && req.useLadder !== false;
+  const activePlayers = toEnginePlayers(activeParts, useLadder);
+  const allHistoryPlayers = toEnginePlayers(allParts, useLadder);
   const history = buildHistoryFromRounds(allHistoryPlayers, dbRoundsToEngineRounds(allRounds));
   const standings =
     mode === GroupMode.ROTATION && rotation === RotationKind.MEXICANO ? buildLiveStandings(allRounds) : undefined;
@@ -361,6 +401,7 @@ export async function appendNextRounds(
     balanceStyle: req.balanceStyle ?? 'TIERED',
     lockedPairs: req.lockedPairs,
     prioritizeLate: req.prioritizeLate ?? true,
+    useLadder,
     seed: req.seed ?? Date.now() % 100000,
   };
 

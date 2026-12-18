@@ -85,6 +85,9 @@ model User {
   avatarUrl       String        @db.MediumText // 存微信头像 base64 data URL（参考 camping，避免上传/域名）；创建时显式置 ""
   gender          Gender        @default(UNKNOWN)
   defaultLevel    SkillLevel    @default(L2)
+  rating          Int?
+  ratedGames      Int           @default(0)
+  ratingSeedLevel SkillLevel?
   wechatAccountId Int           @unique
   wechatAccount   WechatAccount @relation(fields: [wechatAccountId], references: [id])
   createdAt       DateTime      @default(now())

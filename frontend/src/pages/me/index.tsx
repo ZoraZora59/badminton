@@ -1,7 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { View, Text, Input, Button, ScrollView, Form } from '@tarojs/components';
 import Taro, { useDidShow, useDidHide, useShareAppMessage } from '@tarojs/taro';
-import { Gender, SkillLevel, DEFAULT_LEVEL, levelLabel, type UserVM } from '@badminton/shared';
+import { Gender, SkillLevel, DEFAULT_LEVEL, displayUserRating, levelLabel, type UserVM } from '@badminton/shared';
 import { api } from '../../services/endpoints';
 import { ensureLogin } from '../../services/auth';
 import { useUser, setUser } from '../../store/user';
@@ -154,8 +154,15 @@ export default function Me() {
           <Avatar name={headName} src={avatarUrl} size={58} ring />
           <View className="me__hero-info">
             <Text className="me__hero-name">{headName}</Text>
-            <View className="me__hero-badge">
-              <Text className="me__hero-badge-txt">{levelLabel(level)}</Text>
+            <View className="me__hero-badges">
+              <View className="me__hero-badge">
+                <Text className="me__hero-badge-txt">{levelLabel(level)}</Text>
+              </View>
+              <View className="me__hero-rating">
+                <Text className="me__hero-rating-txt num">
+                  天梯 {displayUserRating(level, (user?.ratedGames ?? 0) > 0 ? user?.rating : null)}
+                </Text>
+              </View>
             </View>
           </View>
         </View>

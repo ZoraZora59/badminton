@@ -50,7 +50,7 @@
 | 故事 | 接口 | 测试/页面 | 状态 |
 |---|---|---|---|
 | US-5.1 从签到名单选人 | `GET /activities/:id/participants` | api.test 物化参赛者（真人+Guest）；`grouping` 向导**①选人步骤**默认全选、可点头像排除未上场者 | ✅ |
-| US-5.2 智能平衡 | `POST …/grouping/preview {mode:BALANCED}` | engine.test：两边实力接近、**多轮之间轮换搭档/对手、无完全相同的对阵**（旧引擎每轮阵容原样重复，见 [engine-eval](./engine-eval/README.md) C0/C1）；api.test 平衡预览 | ✅ |
+| US-5.2 智能平衡 | `POST …/grouping/preview {mode:BALANCED}` | engine.test：两边实力接近、**多轮之间轮换搭档/对手、无完全相同的对阵**（旧引擎每轮阵容原样重复，见 [engine-eval](./engine-eval/README.md) C0/C1）；rating.test 覆盖天梯分在同级内微调有效权重且不跨级反转、`useLadder` 默认开启可关、`confirmGrouping` 校验 `participantId` 归属当前活动；api.test 平衡预览 | ✅ |
 | US-5.3 自动轮转 美式/墨式 | preview `{mode:ROTATION, rotation}` + `/grouping/replan` + `/grouping/next-round` | engine.test 美式搭档零重复/对手均摊/拦一边倒对局、墨式按 standings 锁场地且场内按归一化积分拆队；看板支持「重排后续轮次 / 再加 1 轮」消费实时积分 | 🟡 |
 | US-5.4 场地数/轮数/混双/分层/固搭 | preview settings (`balanceStyle`, `lockedPairs`, `prioritizeLate`) | `grouping` 向导收拢为 2 步（折叠已继承参数、新增 `TIERED`/`MIXED_ALL` 分层切换与双打固搭）；12 轮 4 男 4 女混双保持 0 违例；修复 `R{r.index}` 与换位即时重算 | 🟡 |
 | US-5.5 点选换位微调（算法给草稿，人拍板） | `POST /matches/:id/swap`（确认后）+ `grouping` 页草稿态本地交换 | api.test swap：场上↔轮空对调生效；**交互为「选中一人再点另一人(含轮空席)交换」，页面文案与之一致（不再出现"拖拽"误导）** | ✅ |
@@ -86,7 +86,7 @@
 ## E8 个人战绩
 | 故事 | 接口 | 测试/页面 | 状态 |
 |---|---|---|---|
-| US-8.1 累计战绩（局数/胜率/积分/最佳搭档/难兄难弟/趋势） | `GET /users/:id/stats` | 排除已取消活动、`finishedAt ?? createdAt` 排序、`pickTop` 要求 `wins>=1`、`pickWorstPartner` 循环内跳过最佳且 `losses>=1`、`profile` `+8` 时间、`player` 返回键移出状态栏、TA 名称替换硬编码「我」 | 🟡 |
+| US-8.1 累计战绩（局数/胜率/积分/最佳搭档/难兄难弟/趋势/天梯分） | `GET /users/:id/stats`、`GET /users/me` | 排除已取消活动、`finishedAt ?? createdAt` 排序、`pickTop` 要求 `wins>=1`、`pickWorstPartner` 循环内跳过最佳且 `losses>=1`、`profile` `+8` 时间、`player` 返回键移出状态栏、TA 名称替换硬编码「我」；`rating.test` 覆盖天梯分仅统计非取消 `BALANCED` 满编完赛局、单双打共用、改判/取消重算闭环 | 🟡 |
 | US-8.2 分享战绩 | 同上 | `profile` 页分享 | ✅ |
 | US-8.3 只读查看他人战绩 | `GET /users/:id/stats`（免登录） | `profile?id=` 只读 | ✅ |
 
@@ -110,8 +110,8 @@
 `create` 无法条件写，改为先用一次 no-op 条件写拿行锁。已实测该守卫既拦得住也不误伤。
 
 **已知边界（不要写成「已完全解决」）**：
-- 缺人的场次**照样能进入计分**，1 个人打赢 2 个人会原样进今日榜与跨局战绩。是否要拦属产品口径，当前不拦。
-- `confirmGrouping` 不校验 `participantId` 是否属于本活动（既有问题，非本次引入）。
+- 缺人的场次（如 `1v2` 残局）**照样能进入计分**并进今日榜与跨局基础战绩，但**天梯分重算已自动跳过缺人对局**（需双打 2v2 / 单打 1v1 满编才计入天梯分）。
+- 已结束或已取消的活动已拦截 `confirmGrouping` 与 `scoreMatch`；`confirmGrouping` 已校验全部 `participantId` 必须属于当前活动。
 - 一轮里若既有已打完的对局、又有被撤掉的场次，该轮会被当作历史冻结，撤走的人会留在它的轮空名单里（仅展示层残留）。
 - 上述能力**均未经真机 / 微信开发者工具验证**。
 

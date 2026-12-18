@@ -1,5 +1,5 @@
 import { useState, useCallback, useMemo, useRef } from 'react';
-import { View, Text, ScrollView, Picker } from '@tarojs/components';
+import { View, Text, ScrollView, Picker, Switch } from '@tarojs/components';
 import Taro, { useRouter, useDidShow } from '@tarojs/taro';
 import {
   PlayType,
@@ -9,6 +9,7 @@ import {
   SkillLevel,
   courtLabel,
   effectiveTeamStrength,
+  ladderEffectiveWeight,
   playerEffectiveWeight,
   type BalanceStyle,
   type ParticipantVM,
@@ -43,7 +44,7 @@ function estimateRounds(startIso?: string | null, endIso?: string | null) {
 }
 
 const MODE_DESC: Record<string, string> = {
-  BALANCED: '按水平把每片场地两队配得势均力敌；多人多场地默认同水平同场优先。',
+  BALANCED: '按水平把每片场地两队配得势均力敌；同级内结合天梯分微调。',
   AMERICANO: '每轮系统换搭档与对手、尽量不重复，个人积分累计，适合多认识人。',
   MEXICANO: '按当前积分动态配对、强弱搭配，越打越平衡刺激，适合个人天梯。',
 };
@@ -55,9 +56,17 @@ function isSameSexPair(ps: ParticipantVM[]): boolean {
   return (g0 === Gender.MALE && g1 === Gender.MALE) || (g0 === Gender.FEMALE && g1 === Gender.FEMALE);
 }
 
-function teamStrengthOf(ps: ParticipantVM[], isSingles: boolean): number {
+function teamStrengthOf(ps: ParticipantVM[], isSingles: boolean, withLadder: boolean): number {
   return effectiveTeamStrength(
-    ps.map((p) => playerEffectiveWeight(p.level as SkillLevel, 0)),
+    ps.map((p) =>
+      withLadder
+        ? ladderEffectiveWeight(
+            p.level as SkillLevel,
+            p.isGuest ? null : (p.rating ?? null),
+            p.isGuest ? 0 : (p.ratedGames ?? 0),
+          )
+        : playerEffectiveWeight(p.level as SkillLevel, 0),
+    ),
     isSingles || ps.length <= 1,
   );
 }
@@ -79,6 +88,7 @@ export default function Grouping() {
   const [mode, setMode] = useState<GroupMode>(GroupMode.BALANCED);
   const [rotation, setRotation] = useState<RotationKind>(RotationKind.AMERICANO);
   const [balanceStyle, setBalanceStyle] = useState<BalanceStyle>('TIERED');
+  const [useLadder, setUseLadder] = useState(true);
   const [courtCount, setCourtCount] = useState(3);
   const [rounds, setRounds] = useState(6);
   const [lockedPairs, setLockedPairs] = useState<[number, number][]>([]);
@@ -196,6 +206,7 @@ export default function Grouping() {
           rounds,
           mixedDoubles: playType === PlayType.DOUBLES ? mixedDoubles : false,
           balanceStyle: mode === GroupMode.BALANCED ? balanceStyle : undefined,
+          useLadder: mode === GroupMode.BALANCED ? useLadder : undefined,
           lockedPairs: activeLockedPairs.length ? activeLockedPairs : undefined,
           seed: nextSeed,
         });
@@ -221,6 +232,7 @@ export default function Grouping() {
       rounds,
       mixedDoubles,
       balanceStyle,
+      useLadder,
       activeLockedPairs,
     ],
   );
@@ -240,13 +252,14 @@ export default function Grouping() {
     const round = sc.rounds[roundIdx];
     if (!round) return sc;
     const isSingles = round.playType === PlayType.SINGLES;
+    const withLadder = sc.settings.mode === GroupMode.BALANCED && sc.settings.useLadder !== false;
     const replace = (x: number) => (x === a ? b : x === b ? a : x);
     const mapTeam = (t: MatchTeamVM): MatchTeamVM => {
       const participantsNext = t.participants.map((p) => (p.id === a ? pMap.get(b)! : p.id === b ? pMap.get(a)! : p));
       return {
         ...t,
         participants: participantsNext,
-        strength: teamStrengthOf(participantsNext, isSingles),
+        strength: teamStrengthOf(participantsNext, isSingles, withLadder),
       };
     };
     const newRound = {
@@ -329,6 +342,7 @@ export default function Grouping() {
   const teamCells = (team: MatchTeamVM, side: 'a' | 'b') =>
     team.participants.map((p) => {
       const on = picked === p.id;
+      const showCellRating = mode === GroupMode.BALANCED && !p.isGuest && p.rating != null && (p.ratedGames ?? 0) > 0;
       return (
         <View
           key={p.id}
@@ -336,7 +350,10 @@ export default function Grouping() {
           onClick={() => onTapPlayer(p.id)}
         >
           <Avatar name={p.displayName} src={p.avatarUrl} size={20} />
-          <Text className="gp-court__name">{p.displayName}</Text>
+          <View className="gp-court__meta">
+            <Text className="gp-court__name">{p.displayName}</Text>
+            {showCellRating ? <Text className="gp-court__rating num">{p.rating}</Text> : null}
+          </View>
         </View>
       );
     });
@@ -449,6 +466,9 @@ export default function Grouping() {
                         >
                           <Avatar name={p.displayName} src={p.avatarUrl} size={40} ring={on} />
                           <Text className="gp-pick__name">{p.displayName}</Text>
+                          {!p.isGuest && p.rating != null && (p.ratedGames ?? 0) > 0 ? (
+                            <Text className="gp-pick__rating num">{p.level}·{p.rating}</Text>
+                          ) : null}
                           {p.isGuest ? <Text className="gp-pick__guest">临时</Text> : null}
                           {on ? <View className="gp-pick__tick">✓</View> : null}
                         </View>
@@ -547,6 +567,17 @@ export default function Grouping() {
                   {mode === GroupMode.BALANCED ? MODE_DESC.BALANCED : MODE_DESC[rotation]}
                 </Text>
               </View>
+
+              {mode === GroupMode.BALANCED ? (
+                <View className="gp-toggle">
+                  <Text className="gp-toggle__label">天梯同级微调</Text>
+                  <Switch
+                    checked={useLadder}
+                    color="#16a34a"
+                    onChange={(e) => setUseLadder(Boolean(e.detail.value))}
+                  />
+                </View>
+              ) : null}
 
               <View className="gp__settings">
                 <Picker

@@ -3,6 +3,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import type { BoardVersionVM, BoardVM, MatchVM, SummaryVM, TodayRankRowVM } from '@badminton/shared';
 import { ActivityStatus, GroupMode, MatchStatus, PlayType, RotationKind, Team } from '@badminton/shared';
 import { Errors } from '../../lib/errors';
+import { recomputeAllRatings } from '../rating/service';
 import { matchInclude, roundInclude, toMatchVM, toRoundVM } from './mapper';
 
 function hashBoardState(
@@ -163,6 +164,10 @@ export async function scoreMatch(
   scoreB: number,
 ): Promise<MatchVM> {
   const match = await loadMatchForScorer(prisma, matchId, userId);
+  const actStatus = match.round.activity.status as ActivityStatus;
+  if (actStatus === ActivityStatus.CANCELLED || actStatus === ActivityStatus.FINISHED) {
+    throw Errors.conflict('活动已结束或已取消，无法修改比分');
+  }
   if (scoreA === scoreB) throw Errors.badRequest('比分不能相同，需分出胜负');
   const winner = scoreA > scoreB ? Team.A : Team.B;
   await prisma.match.update({
@@ -182,8 +187,13 @@ export async function scoreMatch(
     await prisma.round.update({ where: { id: match.roundId }, data: { status: MatchStatus.FINISHED } });
   }
 
+  const isBalanced = (match.round.mode as GroupMode) === GroupMode.BALANCED;
+  if (isBalanced) {
+    await recomputeAllRatings(prisma);
+  }
+
   const updated = await prisma.match.findUnique({ where: { id: matchId }, include: matchInclude });
-  return toMatchVM(updated!, match.round.index, match.round.playType as PlayType);
+  return toMatchVM(updated!, match.round.index, match.round.playType as PlayType, isBalanced);
 }
 
 /**

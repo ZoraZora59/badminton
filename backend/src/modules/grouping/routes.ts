@@ -26,6 +26,7 @@ const PreviewBody = z.object({
   balanceStyle: BalanceStyleSchema,
   lockedPairs: LockedPairsSchema,
   prioritizeLate: z.boolean().optional(),
+  useLadder: z.boolean().optional(),
   seed: z.number().int().optional(),
 });
 
@@ -34,6 +35,7 @@ const ReplanBody = z.object({
   balanceStyle: BalanceStyleSchema,
   lockedPairs: LockedPairsSchema,
   prioritizeLate: z.boolean().optional(),
+  useLadder: z.boolean().optional(),
   seed: z.number().int().optional(),
 });
 
@@ -43,6 +45,7 @@ const NextRoundBody = z.object({
   balanceStyle: BalanceStyleSchema,
   lockedPairs: LockedPairsSchema,
   prioritizeLate: z.boolean().optional(),
+  useLadder: z.boolean().optional(),
   seed: z.number().int().optional(),
 });
 
@@ -59,6 +62,7 @@ const ConfirmBody = z.object({
       balanceStyle: BalanceStyleSchema,
       lockedPairs: LockedPairsSchema,
       prioritizeLate: z.boolean().optional(),
+      useLadder: z.boolean().optional(),
       seed: z.number().int().optional(),
     }),
     rounds: z.array(

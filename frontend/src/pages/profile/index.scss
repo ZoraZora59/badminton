@@ -73,8 +73,14 @@
     font-weight: 700;
     color: #fff;
   }
+  &__badges {
+    margin-top: 5px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
   &__level {
-    margin-top: 4px;
     padding: 3px 10px;
     border-radius: 8px;
     background: rgba(215, 242, 107, 0.22);
@@ -84,6 +90,17 @@
     font-size: 12px;
     font-weight: 600;
     color: #eaffb0;
+  }
+  &__rating {
+    padding: 3px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.16);
+    width: fit-content;
+  }
+  &__rating-txt {
+    font-size: 12px;
+    font-weight: 600;
+    color: #fff;
   }
 
   /* ===== 内容区 ===== */
