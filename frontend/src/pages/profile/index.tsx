@@ -6,7 +6,7 @@ import { api } from '../../services/endpoints';
 import { ensureLogin } from '../../services/auth';
 import { toastError } from '../../services/api';
 import { useNavMetrics } from '../../hooks/useNavMetrics';
-import { Avatar, Empty, PrimaryButton } from '../../components';
+import { Avatar, Empty, Icon, PrimaryButton } from '../../components';
 import { fmtHM, fmtMonthDay } from '../../utils/format';
 import { goBack } from '../../utils/nav';
 import './index.scss';
@@ -24,7 +24,8 @@ export default function Profile() {
 
   const [stats, setStats] = useState<UserStatsVM | null>(null);
   const [loaded, setLoaded] = useState(false);
-  const [showRecent, setShowRecent] = useState(false);
+  const [showAllRecent, setShowAllRecent] = useState(false);
+  const [selectedMatchId, setSelectedMatchId] = useState<number | null>(null);
 
   const explainRating = useCallback(() => {
     const games = stats?.user.ratedGames ?? 0;
@@ -74,7 +75,7 @@ export default function Profile() {
     const win = stats ? Math.round(stats.winRate * 100) : 0;
     return {
       title: `${name}的羽球战绩：${stats?.totalGames ?? 0} 局 · 胜率 ${win}%`,
-      path: stats ? `/pages/profile/index?id=${stats.user.id}` : '/pages/profile/index',
+      path: stats ? `/pages/player/index?id=${stats.user.id}` : '/pages/home/index',
     };
   });
   useShareTimeline(() => {
@@ -88,23 +89,38 @@ export default function Profile() {
 
   const user = stats?.user;
   const selfLabel = isOther ? user?.nickname || 'TA' : '我';
-  const trend = stats?.trend ?? [];
+  const totalGames = stats?.totalGames ?? 0;
+  const wins = stats?.wins ?? 0;
+  const losses = stats?.losses ?? 0;
+  const winPct = stats ? Math.round(stats.winRate * 100) : 0;
+  const points = stats?.points ?? 0;
+  const avgPts = totalGames ? (points / totalGames).toFixed(1) : '0.0';
+
   const recentMatches = stats?.recentMatches ?? [];
-  const trendResults = [...recentMatches]
-    .slice(0, trend.length)
-    .reverse()
-    .map((m) => m.result);
-  const trendMax = Math.max(1, ...trend);
-  const bars = trend.length ? trend : [0, 0, 0, 0, 0, 0, 0];
+  const trendItems = [...recentMatches].slice(0, 7).reverse();
+  const recentWins = trendItems.filter((m) => m.result === 'WIN').length;
+  const recentLosses = trendItems.length - recentWins;
+  const maxScore = Math.max(21, ...trendItems.map((m) => Math.max(m.scoreFor, m.scoreAgainst)));
+  const visibleMatches = showAllRecent ? recentMatches : recentMatches.slice(0, 3);
+
   const isNewbie = !!stats && stats.totalGames === 0;
   const bestRec = partnerRecord(stats?.bestPartner);
   const nemesisRec = partnerRecord(stats?.nemesis);
+
+  const onSelectTrend = (matchId: number) => {
+    setSelectedMatchId((prev) => (prev === matchId ? null : matchId));
+    const idx = recentMatches.findIndex((m) => m.matchId === matchId);
+    if (idx >= 3) {
+      setShowAllRecent(true);
+    }
+  };
 
   return (
     <View className="profile">
       {/* 绿色 Hero */}
       <View className="profile__header">
-        <View className="profile__blob" />
+        <View className="profile__glow" />
+        <View className="profile__arc" />
         <View className="profile__statusbar" style={{ height: `${nav.statusBarHeight}px` }} />
         {isOther ? (
           <View className="profile__nav" style={{ height: `${nav.navBarHeight}px`, paddingRight: `${nav.capsuleReserve}px` }}>
@@ -114,8 +130,11 @@ export default function Profile() {
             <Text className="profile__nav-title">球友战绩</Text>
           </View>
         ) : null}
-        <View className={`profile__hero ${isOther ? 'profile__hero--sub' : ''}`}>
-          <Avatar name={user?.nickname} src={user?.avatarUrl} size={58} ring />
+        <View
+          className={`profile__hero ${isOther ? 'profile__hero--sub' : ''}`}
+          style={!isOther ? { paddingRight: `${nav.capsuleReserve}px` } : undefined}
+        >
+          <Avatar name={user?.nickname} src={user?.avatarUrl} size={62} ring />
           <View className="profile__id">
             <Text className="profile__name">{user?.nickname ?? '—'}</Text>
             {user ? (
@@ -134,141 +153,197 @@ export default function Profile() {
         </View>
       </View>
 
-      {/* 内容区 */}
-      <ScrollView scrollY className="profile__body">
-        <View className="profile__inner">
-          {loaded && !stats ? (
-            <Empty text="暂无战绩数据" hint="打几局，这里就会有你的高光时刻" />
-          ) : isNewbie ? (
-            <View className="profile__newbie">
-              <Empty
-                text={isOther ? 'TA 还没有记录局' : '还没打过记录局'}
-                hint={isOther ? '打完计分后，战绩会沉淀在这里' : '报名一场球局，打完计分就有你的战绩'}
-              />
-              {!isOther ? (
-                <View className="profile__newbie-cta">
-                  <PrimaryButton text="去报名球局" onClick={() => Taro.switchTab({ url: '/pages/home/index' })} />
-                  <View className="profile__newbie-gap" />
-                  <PrimaryButton text="发起球局" variant="outline" onClick={() => Taro.navigateTo({ url: '/pages/create/index' })} />
-                </View>
-              ) : null}
-            </View>
-          ) : (
-            <>
-              {/* 统计三宫格 */}
-              <View className="profile__row">
-                <View className="profile__stat">
-                  <Text className="profile__stat-num num">{stats?.totalGames ?? 0}</Text>
-                  <Text className="profile__stat-label">参赛局</Text>
-                </View>
-                <View className="profile__stat">
-                  <Text className="profile__stat-num num profile__stat-num--green">
-                    {stats ? Math.round(stats.winRate * 100) : 0}%
-                  </Text>
-                  <Text className="profile__stat-label">胜率</Text>
-                </View>
-                <View className="profile__stat">
-                  <Text className="profile__stat-num num">{stats?.points ?? 0}</Text>
-                  <Text className="profile__stat-label">积分</Text>
-                </View>
+      {/* 内容区（外层 View 承担圆角裁切，避免 iOS ScrollView 圆角平切） */}
+      <View className="profile__body">
+        <ScrollView scrollY className="profile__scroll">
+          <View className="profile__inner">
+            {loaded && !stats ? (
+              <Empty text="暂无战绩数据" hint="打几局，这里就会有你的高光时刻" />
+            ) : isNewbie ? (
+              <View className="profile__newbie">
+                <Empty
+                  text={isOther ? 'TA 还没有记录局' : '还没打过记录局'}
+                  hint={isOther ? '打完计分后，战绩会沉淀在这里' : '报名一场球局，打完计分就有你的战绩'}
+                />
+                {!isOther ? (
+                  <View className="profile__newbie-cta">
+                    <PrimaryButton text="去报名球局" onClick={() => Taro.switchTab({ url: '/pages/home/index' })} />
+                    <View className="profile__newbie-gap" />
+                    <PrimaryButton text="发起球局" variant="outline" onClick={() => Taro.navigateTo({ url: '/pages/create/index' })} />
+                  </View>
+                ) : null}
               </View>
-
-              {/* 最佳搭档 / 难兄难弟 */}
-              <View className="profile__row">
-                <View className="profile__mini" onClick={explainPartner}>
-                  <View className="profile__mini-av profile__mini-av--partner">
-                    <Avatar name={stats?.bestPartner?.displayName} src={stats?.bestPartner?.avatarUrl} size={34} />
+            ) : (
+              <>
+                {/* 核心战绩一体卡 */}
+                <View className="profile__summary">
+                  <View className="profile__stat">
+                    <Text className="profile__stat-num num">{totalGames}</Text>
+                    <Text className="profile__stat-label">参赛局</Text>
+                    <Text className="profile__stat-sub num">{wins}胜 {losses}负</Text>
                   </View>
-                  <View className="profile__mini-info">
-                    <Text className="profile__mini-label">最佳搭档<Text className="profile__mini-q">?</Text></Text>
-                    <Text className="profile__mini-name">{stats?.bestPartner?.displayName ?? '暂无'}</Text>
-                    {bestRec ? <Text className="profile__mini-rec num">{bestRec}</Text> : null}
-                  </View>
-                </View>
-                <View className="profile__mini" onClick={explainNemesis}>
-                  <View className="profile__mini-av profile__mini-av--nemesis">
-                    <Avatar name={stats?.nemesis?.displayName} src={stats?.nemesis?.avatarUrl} size={34} />
-                  </View>
-                  <View className="profile__mini-info">
-                    <Text className="profile__mini-label">难兄难弟<Text className="profile__mini-q">?</Text></Text>
-                    <Text className="profile__mini-name">{stats?.nemesis?.displayName ?? '暂无'}</Text>
-                    {nemesisRec ? <Text className="profile__mini-rec num">{nemesisRec}</Text> : null}
-                  </View>
-                </View>
-              </View>
-
-              {/* 积分趋势（胜绿/负暖灰，点击展开近期对局） */}
-              <View className="profile__trend" onClick={() => recentMatches.length && setShowRecent((s) => !s)}>
-                <View className="profile__trend-head">
-                  <Text className="profile__trend-title">积分趋势</Text>
-                  {recentMatches.length ? (
-                    <Text className="profile__trend-sub">
-                      {showRecent ? '收起对局 ▲' : '看近期对局 ▼'}
+                  <View className="profile__stat-sep" />
+                  <View className="profile__stat">
+                    <Text className={`profile__stat-num num ${winPct >= 50 ? 'profile__stat-num--green' : ''}`}>
+                      {winPct}%
                     </Text>
-                  ) : (
-                    <Text className="profile__trend-sub">近 {trend.length || 7} 局 ↗</Text>
-                  )}
+                    <Text className="profile__stat-label">胜率</Text>
+                    <View className="profile__rate-track">
+                      <View className="profile__rate-fill" style={{ width: `${Math.max(6, winPct)}%` }} />
+                    </View>
+                  </View>
+                  <View className="profile__stat-sep" />
+                  <View className="profile__stat">
+                    <Text className="profile__stat-num num">{points}</Text>
+                    <Text className="profile__stat-label">总得分</Text>
+                    <Text className="profile__stat-sub num">均 {avgPts}</Text>
+                  </View>
                 </View>
-                <View className="profile__bars">
-                  {bars.map((v, i) => {
-                    const h = Math.max(8, Math.round((v / trendMax) * 92));
-                    const last = i === bars.length - 1;
-                    const res = trend.length ? trendResults[i] : undefined;
-                    const tone = res === 'WIN' ? 'profile__bar--win' : res === 'LOSS' ? 'profile__bar--loss' : '';
-                    return (
-                      <View
-                        key={i}
-                        className={`profile__bar ${tone} ${last ? 'profile__bar--on' : ''}`}
-                        style={{ height: `${h}%` }}
-                      />
-                    );
-                  })}
-                </View>
-              </View>
 
-              {/* 近期对局明细（+8 时区） */}
-              {showRecent && recentMatches.length ? (
-                <View className="profile__matches">
-                  {recentMatches.map((m) => {
-                    const win = m.result === 'WIN';
-                    return (
-                      <View key={m.matchId} className="profile__match">
-                        <View className={`profile__match-tag ${win ? 'profile__match-tag--win' : 'profile__match-tag--loss'}`}>
-                          {win ? '胜' : '负'}
-                        </View>
-                        <View className="profile__match-body">
-                          <View className="profile__match-line">
-                            <Text className="profile__match-vs">
-                              {m.partners.length ? `${selfLabel} / ${m.partners.join('、')}` : selfLabel}
-                            </Text>
-                            <Text className="profile__match-score num">{m.scoreFor} : {m.scoreAgainst}</Text>
-                          </View>
-                          <View className="profile__match-line profile__match-line--sub">
-                            <Text className="profile__match-opp">vs {m.opponents.join('、') || '对手'}</Text>
-                            <Text className="profile__match-date num">
-                              {fmtMonthDay(m.playedAt)} {fmtHM(m.playedAt)}
-                            </Text>
-                          </View>
+                {/* 最佳搭档 / 难兄难弟 */}
+                <View className="profile__row">
+                  <View className="profile__mini" onClick={explainPartner}>
+                    <View className="profile__mini-av profile__mini-av--partner">
+                      <Avatar name={stats?.bestPartner?.displayName} src={stats?.bestPartner?.avatarUrl} size={40} />
+                    </View>
+                    <View className="profile__mini-info">
+                      <View className="profile__mini-head">
+                        <Text className="profile__mini-label">最佳搭档</Text>
+                        <View className="profile__mini-q">
+                          <Text className="profile__mini-q-txt">?</Text>
                         </View>
                       </View>
-                    );
-                  })}
+                      <Text className="profile__mini-name">{stats?.bestPartner?.displayName ?? '暂无'}</Text>
+                      {bestRec ? (
+                        <View className="profile__mini-badge profile__mini-badge--win">
+                          <Text className="profile__mini-badge-txt num">{bestRec}</Text>
+                        </View>
+                      ) : null}
+                    </View>
+                  </View>
+                  <View className="profile__mini" onClick={explainNemesis}>
+                    <View className="profile__mini-av profile__mini-av--nemesis">
+                      <Avatar name={stats?.nemesis?.displayName} src={stats?.nemesis?.avatarUrl} size={40} />
+                    </View>
+                    <View className="profile__mini-info">
+                      <View className="profile__mini-head">
+                        <Text className="profile__mini-label">难兄难弟</Text>
+                        <View className="profile__mini-q">
+                          <Text className="profile__mini-q-txt">?</Text>
+                        </View>
+                      </View>
+                      <Text className="profile__mini-name">{stats?.nemesis?.displayName ?? '暂无'}</Text>
+                      {nemesisRec ? (
+                        <View className="profile__mini-badge profile__mini-badge--loss">
+                          <Text className="profile__mini-badge-txt num">{nemesisRec}</Text>
+                        </View>
+                      ) : null}
+                    </View>
+                  </View>
                 </View>
-              ) : null}
-            </>
-          )}
-          <View className={`profile__pad${!isOther && stats ? '' : ' profile__pad--bare'}`} />
-        </View>
-      </ScrollView>
 
-      {/* 分享（仅看自己时） */}
-      {!isOther && stats ? (
-        <View className="profile__footer">
-          <Button className="profile__share" openType="share">
-            分享我的战绩
-          </Button>
-        </View>
-      ) : null}
+                {/* 近 N 局得分趋势 */}
+                {trendItems.length ? (
+                  <View className="profile__trend">
+                    <View className="profile__card-head">
+                      <Text className="profile__card-title">近 {trendItems.length} 局得分</Text>
+                      <Text className="profile__trend-sum num">{recentWins}胜 {recentLosses}负</Text>
+                    </View>
+                    <View className="profile__bars">
+                      {trendItems.map((m, i) => {
+                        const pct = Math.max(14, Math.min(100, Math.round((m.scoreFor / maxScore) * 100)));
+                        const isWin = m.result === 'WIN';
+                        const isLatest = i === trendItems.length - 1;
+                        const active = selectedMatchId != null ? selectedMatchId === m.matchId : isLatest;
+                        return (
+                          <View
+                            key={m.matchId}
+                            className="profile__bar-col"
+                            onClick={() => onSelectTrend(m.matchId)}
+                          >
+                            <Text className={`profile__bar-val num ${active ? 'profile__bar-val--on' : ''}`}>
+                              {m.scoreFor}
+                            </Text>
+                            <View className="profile__bar-track">
+                              <View
+                                className={`profile__bar-fill ${isWin ? 'profile__bar-fill--win' : 'profile__bar-fill--loss'} ${active ? 'profile__bar-fill--on' : ''}`}
+                                style={{ height: `${pct}%` }}
+                              />
+                            </View>
+                            <Text className={`profile__bar-res ${isWin ? 'profile__bar-res--win' : 'profile__bar-res--loss'}`}>
+                              {isWin ? '胜' : '负'}
+                            </Text>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
+
+                {/* 近期对局分组卡片（默认展示前 3 局，支持展开全部） */}
+                {recentMatches.length ? (
+                  <View className="profile__recent">
+                    <View className="profile__card-head">
+                      <Text className="profile__card-title">近期对局</Text>
+                      {recentMatches.length > 3 ? (
+                        <Text
+                          className="profile__card-act"
+                          onClick={() => setShowAllRecent((s) => !s)}
+                        >
+                          {showAllRecent ? '收起 ▲' : `展开全部 (${recentMatches.length}) ▼`}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <View className="profile__matches">
+                      {visibleMatches.map((m) => {
+                        const win = m.result === 'WIN';
+                        const highlighted = selectedMatchId === m.matchId;
+                        return (
+                          <View
+                            key={m.matchId}
+                            className={`profile__match ${highlighted ? 'profile__match--active' : ''}`}
+                          >
+                            <View className={`profile__match-tag ${win ? 'profile__match-tag--win' : 'profile__match-tag--loss'}`}>
+                              <Text className="profile__match-tag-txt">{win ? '胜' : '负'}</Text>
+                            </View>
+                            <View className="profile__match-body">
+                              <View className="profile__match-line">
+                                <Text className="profile__match-vs">
+                                  {m.partners.length ? `${selfLabel} / ${m.partners.join('、')}` : selfLabel}
+                                </Text>
+                                <Text className={`profile__match-score num ${win ? 'profile__match-score--win' : ''}`}>
+                                  {m.scoreFor} : {m.scoreAgainst}
+                                </Text>
+                              </View>
+                              <View className="profile__match-line profile__match-line--sub">
+                                <Text className="profile__match-opp">vs {m.opponents.join('、') || '对手'}</Text>
+                                <Text className="profile__match-date num">
+                                  {fmtMonthDay(m.playedAt)} {fmtHM(m.playedAt)}
+                                </Text>
+                              </View>
+                            </View>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
+
+                {/* 分享按钮随内容流展示（避免底部孤立双层白底栏） */}
+                {!isOther && stats ? (
+                  <View className="profile__share-wrap">
+                    <Button className="profile__share" openType="share">
+                      <Icon name="share" size={16} color="#0b6e35" />
+                      <Text className="profile__share-txt">分享我的战绩</Text>
+                    </Button>
+                  </View>
+                ) : null}
+              </>
+            )}
+            <View className={`profile__pad ${!isOther ? 'profile__pad--tab' : ''}`} />
+          </View>
+        </ScrollView>
+      </View>
     </View>
   );
 }

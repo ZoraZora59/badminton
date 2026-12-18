@@ -7,18 +7,29 @@
   /* ===== 绿色 Hero ===== */
   &__header {
     position: relative;
-    background: linear-gradient(150deg, var(--c-primary), var(--c-primary-deep));
-    padding-bottom: 20px;
+    background: linear-gradient(155deg, #16a34a 0%, #0d8541 55%, #096432 100%);
+    padding-bottom: 34px;
     overflow: hidden;
   }
-  &__blob {
+  &__glow {
     position: absolute;
-    right: -26px;
-    top: -20px;
-    width: 120px;
-    height: 120px;
+    right: -36px;
+    top: -28px;
+    width: 180px;
+    height: 180px;
     border-radius: 50%;
-    background: rgba(215, 242, 107, 0.14);
+    background: radial-gradient(circle, rgba(215, 242, 107, 0.2) 0%, rgba(215, 242, 107, 0) 70%);
+    pointer-events: none;
+  }
+  &__arc {
+    position: absolute;
+    right: -28px;
+    bottom: -44px;
+    width: 132px;
+    height: 132px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    pointer-events: none;
   }
   &__statusbar {
     height: env(safe-area-inset-top);
@@ -54,7 +65,7 @@
   &__hero {
     position: relative;
     z-index: 1;
-    padding: 20px 20px 0;
+    padding: 16px 20px 0;
     display: flex;
     align-items: center;
     gap: 14px;
@@ -72,9 +83,12 @@
     font-size: 20px;
     font-weight: 700;
     color: #fff;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   &__badges {
-    margin-top: 5px;
+    margin-top: 6px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -95,6 +109,7 @@
     padding: 3px 10px;
     border-radius: 8px;
     background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.24);
     width: fit-content;
   }
   &__rating-txt {
@@ -107,17 +122,23 @@
   &__body {
     flex: 1;
     min-height: 0;
-    margin-top: -10px;
+    position: relative;
+    z-index: 2;
+    margin-top: -18px;
     background: var(--c-bg);
-    border-radius: 18px 18px 0 0;
+    border-radius: 20px 20px 0 0;
+    overflow: hidden;
+  }
+  &__scroll {
+    height: 100%;
   }
   &__inner {
-    padding: 16px;
+    padding: 16px 16px 0;
   }
   &__row {
     display: flex;
-    gap: 9px;
-    margin-bottom: 13px;
+    gap: 10px;
+    margin-bottom: 12px;
   }
   &__newbie {
     padding-top: 20px;
@@ -130,25 +151,36 @@
     height: 10px;
   }
   &__pad {
-    height: 24px;
+    height: calc(24px + env(safe-area-inset-bottom));
 
-    /* 无分享底栏（看他人/空态）时，中区直铺到视口底，需自行清开固定底栏带 */
-    &--bare {
-      height: var(--tabbar-band);
+    &--tab {
+      height: calc(20px + var(--tabbar-band));
     }
   }
 
-  /* 统计三宫格 */
+  /* 核心战绩一体卡 */
+  &__summary {
+    background: var(--c-card);
+    border-radius: var(--radius-card);
+    padding: 18px 8px;
+    box-shadow: var(--shadow-card);
+    display: flex;
+    align-items: center;
+    margin-bottom: 12px;
+  }
   &__stat {
     flex: 1;
-    background: var(--c-card);
-    border-radius: 14px;
-    padding: 13px 8px;
-    text-align: center;
-    box-shadow: 0 1px 6px rgba(20, 40, 28, 0.04);
+    min-width: 0;
     display: flex;
     flex-direction: column;
     align-items: center;
+    text-align: center;
+  }
+  &__stat-sep {
+    width: 1px;
+    height: 36px;
+    background: var(--c-border-2);
+    flex-shrink: 0;
   }
   &__stat-num {
     font-size: 24px;
@@ -157,166 +189,277 @@
     line-height: 1.1;
 
     &--green {
-      color: var(--c-primary);
+      color: var(--c-primary-text);
     }
   }
   &__stat-label {
     font-size: 12px;
     font-weight: 500;
     color: var(--c-text-4);
+    margin-top: 4px;
+  }
+  &__stat-sub {
+    font-size: 12px;
+    color: var(--c-text-3);
     margin-top: 3px;
+  }
+  &__rate-track {
+    margin-top: 6px;
+    width: 48px;
+    height: 4px;
+    border-radius: 999px;
+    background: #eaf0ec;
+    overflow: hidden;
+  }
+  &__rate-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--c-primary);
   }
 
   /* 最佳搭档 / 难兄难弟 */
   &__mini {
     flex: 1;
     background: var(--c-card);
-    border-radius: 14px;
+    border-radius: var(--radius-card);
     padding: 12px;
-    box-shadow: 0 1px 6px rgba(20, 40, 28, 0.04);
+    box-shadow: var(--shadow-card);
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
     min-width: 0;
   }
   &__mini-av {
     flex-shrink: 0;
-    width: 34px;
-    height: 34px;
+    padding: 2px;
     border-radius: 50%;
-    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
 
     &--partner {
-      background: #cfe3d6;
+      background: #e6f4ec;
     }
     &--nemesis {
-      background: #dde7e1;
+      background: #eef2f0;
     }
   }
   &__mini-info {
+    flex: 1;
     min-width: 0;
   }
+  &__mini-head {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
   &__mini-label {
-    display: block;
     font-size: 12px;
     font-weight: 500;
     color: var(--c-text-4);
   }
+  &__mini-q {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--c-border-2);
+    flex-shrink: 0;
+  }
+  &__mini-q-txt {
+    font-size: 12px;
+    line-height: 1;
+    font-weight: 700;
+    color: var(--c-text-4);
+  }
   &__mini-name {
     display: block;
-    margin-top: 1px;
-    font-size: 13px;
+    margin-top: 2px;
+    font-size: 14px;
     font-weight: 600;
     color: var(--c-text);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  &__mini-rec {
-    display: block;
-    margin-top: 2px;
+  &__mini-badge {
+    margin-top: 4px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    width: fit-content;
+
+    &--win {
+      background: #e6f4ec;
+    }
+    &--loss {
+      background: #eef2f0;
+    }
+  }
+  &__mini-badge-txt {
     font-size: 12px;
-    color: var(--c-text-3);
+    font-weight: 600;
+  }
+  &__mini-badge--win &__mini-badge-txt {
+    color: #0b6e35;
+  }
+  &__mini-badge--loss &__mini-badge-txt {
+    color: #525c64;
   }
 
-  /* 积分趋势 */
-  &__trend {
-    background: var(--c-card);
-    border-radius: 14px;
-    padding: 14px;
-    box-shadow: 0 1px 6px rgba(20, 40, 28, 0.04);
+  /* 公共卡片标题行 */
+  &__card-head {
     display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  &__trend-head {
-    display: flex;
-    justify-content: space-between;
     align-items: center;
+    justify-content: space-between;
   }
-  &__trend-title {
-    font-size: 12px;
+  &__card-title {
+    font-size: 14px;
     font-weight: 600;
     color: var(--c-text);
   }
-  &__trend-sub {
+  &__card-act {
     font-size: 12px;
-    font-weight: 500;
-    color: var(--c-primary);
+    font-weight: 600;
+    color: var(--c-primary-text);
+  }
+
+  /* 近 N 局得分趋势（清爽绿 + 雾灰胶囊柱） */
+  &__trend {
+    background: var(--c-card);
+    border-radius: var(--radius-card);
+    padding: 14px;
+    box-shadow: var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  &__trend-sum {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--c-text-3);
   }
   &__bars {
-    height: 110px;
     display: flex;
     align-items: flex-end;
-    gap: 7px;
+    justify-content: space-between;
+    gap: 6px;
   }
-  &__bar {
+  &__bar-col {
     flex: 1;
-    background: #e3ebe6;
-    border-radius: 5px 5px 0 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+  }
+  &__bar-val {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--c-text-3);
+
+    &--on {
+      color: var(--c-text);
+      font-weight: 700;
+    }
+  }
+  &__bar-track {
+    width: 18px;
+    height: 92px;
+    border-radius: 999px;
+    background: #f1f5f2;
+    display: flex;
+    align-items: flex-end;
+    overflow: hidden;
+  }
+  &__bar-fill {
+    width: 100%;
+    border-radius: 999px;
 
     &--win {
-      background: rgba(22, 163, 74, 0.55);
+      background: #34c769;
+      opacity: 0.78;
     }
     &--loss {
-      background: #e6cbb0;
+      background: #cfd9d3;
     }
-    &--on {
-      background: var(--c-primary);
+    &--win.profile__bar-fill--on {
+      background: linear-gradient(180deg, #22c55e, #0b7a3b);
+      opacity: 1;
     }
-    &--loss.profile__bar--on {
-      background: var(--c-warn);
+    &--loss.profile__bar-fill--on {
+      background: #7c8d84;
     }
   }
-
-  /* 最佳搭档 / 难兄难弟 名称旁的解释提示 */
-  &__mini-q {
-    display: inline-block;
-    margin-left: 3px;
-    width: 11px;
-    height: 11px;
-    line-height: 11px;
-    text-align: center;
-    border-radius: 50%;
-    background: var(--c-border-2);
-    color: var(--c-text-4);
+  &__bar-res {
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
+
+    &--win {
+      color: var(--c-primary-text);
+    }
+    &--loss {
+      color: var(--c-text-disabled);
+    }
   }
 
-  /* 近期对局明细 */
+  /* 近期对局分组卡片 */
+  &__recent {
+    margin-top: 12px;
+    background: var(--c-card);
+    border-radius: var(--radius-card);
+    padding: 14px;
+    box-shadow: var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
   &__matches {
     display: flex;
     flex-direction: column;
-    gap: 8px;
   }
   &__match {
-    background: var(--c-card);
-    border-radius: 12px;
-    padding: 10px 12px;
-    box-shadow: 0 1px 6px rgba(20, 40, 28, 0.04);
     display: flex;
     align-items: center;
     gap: 10px;
+    padding: 10px 4px;
+    border-radius: 10px;
+
+    & + & {
+      border-top: 1px solid var(--c-border-2);
+    }
+
+    &--active {
+      background: #f3f9f5;
+      padding: 10px 8px;
+    }
   }
   &__match-tag {
     flex-shrink: 0;
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 11px;
-    font-weight: 700;
-    color: #fff;
 
     &--win {
-      background: var(--c-primary);
+      background: #e6f4ec;
     }
     &--loss {
-      background: #b8c4bd;
+      background: #eef2f0;
     }
+  }
+  &__match-tag-txt {
+    font-size: 12px;
+    font-weight: 700;
+  }
+  &__match-tag--win &__match-tag-txt {
+    color: #0b6e35;
+  }
+  &__match-tag--loss &__match-tag-txt {
+    color: #616b73;
   }
   &__match-body {
     flex: 1;
@@ -335,7 +478,7 @@
   &__match-vs {
     flex: 1;
     min-width: 0;
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--c-text);
     overflow: hidden;
@@ -344,9 +487,13 @@
   }
   &__match-score {
     flex-shrink: 0;
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 700;
     color: var(--c-text);
+
+    &--win {
+      color: var(--c-primary-text);
+    }
   }
   &__match-opp {
     flex: 1;
@@ -363,30 +510,29 @@
     color: var(--c-text-4);
   }
 
-  /* ===== 分享底栏 ===== */
-  &__footer {
-    flex-shrink: 0;
-    /* 底部常驻 tab 为 fixed，分享按钮需清开底栏带（band 已含安全区） */
-    padding: 14px 16px calc(18px + var(--tabbar-band));
-    background: var(--c-card);
-    border-top: 1px solid var(--c-border-2);
+  /* 内容流分享按钮 */
+  &__share-wrap {
+    margin-top: 14px;
   }
   &__share {
     margin: 0;
     height: 46px;
     border-radius: var(--radius-btn);
-    border: 1.5px solid var(--c-primary);
+    border: 1.5px solid rgba(22, 163, 74, 0.35);
     background: var(--c-card);
+    box-shadow: var(--shadow-card);
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--c-primary);
-    line-height: 46px;
+    gap: 7px;
 
     &::after {
       border: none;
     }
+  }
+  &__share-txt {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--c-primary-text);
   }
 }

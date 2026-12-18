@@ -17,12 +17,13 @@
   }
   &__deco {
     position: absolute;
-    right: -26px;
-    top: -20px;
-    width: 120px;
-    height: 120px;
+    right: -36px;
+    top: -28px;
+    width: 180px;
+    height: 180px;
     border-radius: 50%;
-    background: rgba(215, 242, 107, 0.14);
+    background: radial-gradient(circle, rgba(215, 242, 107, 0.2) 0%, rgba(215, 242, 107, 0) 70%);
+    pointer-events: none;
   }
   &__hero {
     position: relative;
@@ -74,6 +75,8 @@
   &__body {
     flex: 1;
     min-height: 0;
+    position: relative;
+    z-index: 2;
     margin-top: -12px;
     border-radius: 18px 18px 0 0;
     background: var(--c-bg);

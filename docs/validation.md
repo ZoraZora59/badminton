@@ -171,9 +171,9 @@ CI：`.github/workflows/ci.yml` 每次 push master 跑 shared 构建 + 前端 ty
 
 链路：nginx(443, Let's Encrypt) → 反代 `/api` → pm2 `badminton-backend`(127.0.0.1:3010, env=prod, auth=wechat) → MySQL 内网 127.0.0.1:3204 **库 badminton**（线上库，已 push schema + seed 数据）。验证用的是真正的线上 `badminton` 库，非 dev 库。本次混双特性新增的 `Activity.mixedDoubles` 列已通过 SSH 在线上库补齐（`tinyint(1) NOT NULL DEFAULT 0`，与 dev 一致），对旧代码向后兼容，待新代码部署后生效。
 
-**本地版本记录**：`frontend/ci/version.json` 记录最近上传版本号为 `0.1.35`（已通过微信开发者工具官方 CLI 上传开发版，主包 `536.3 KB` / `549,124 B`）。
+**本地版本记录**：`frontend/ci/version.json` 记录最近上传版本号为 `0.1.36`（已通过微信开发者工具官方 CLI 上传开发版，主包 `541.5 KB` / `554,513 B`）。
 
-**微信开发者工具模拟器实测（DevTools MCP，`v0.1.35`）**：已打开 `pages/home/index`、`pages/player/index?id=14`、`pages/profile/index`、`pages/me/index` 与 `pages/activity/index?id=17` 并逐张截图核验——`中羽 L2` 与 `天梯 996` 徽章并排无溢出、顶部胶囊/状态栏及底栏无遮挡，console 无 error；`checkin` 与 `grouping`（天梯副标题、选人/预览与「天梯同级微调」开关）为避免触发线上历史活动 GET 写副作用未在线上已结束局打开，留待下次建局时在端上点验。
+**微信开发者工具模拟器实测（DevTools MCP，`v0.1.35` / `v0.1.36`）**：已打开 `pages/home/index`、`pages/player/index?id=14`、`pages/profile/index`、`pages/me/index` 与 `pages/activity/index?id=17` 并逐张截图核验——`v0.1.36` 战绩页（`profile` / `player`）已重塑为柔光 Hero + 圆角容器裁切 + 3 列战绩一体卡 + 居中 `?` 拍档卡 + 绿/雾灰胶囊得分趋势 + 默认展示前 3 局近期对局 + 内容流分享按钮，`me` 页同步柔光过渡，`中羽 L2` 与 `天梯 996` 并排无溢出、顶部胶囊与底栏无遮挡，console 0 error；`checkin` 与 `grouping`（天梯副标题、选人/预览与「天梯同级微调」开关）为避免触发线上历史活动 GET 写副作用未在线上已结束局打开，留待下次建局时在端上点验。
 
 **最后一步（仅你能在微信后台做）**：request 合法域名加 `https://badminton.zorazora.cn`，再把开发版设为「体验版」即可真机验证。
 
